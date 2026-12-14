@@ -16,7 +16,7 @@ only answers ``get_visibility``) is searched with
 """
 
 # Standard library
-from collections.abc import Callable, Collection
+from collections.abc import Collection
 from typing import Any
 
 # Third-party
@@ -31,6 +31,14 @@ from .models import clean_target_name
 # Per-timestep result fields that hold one value for the roll held, echoed
 # at every timestep by get_visibility(optimize_roll=True).
 _PER_ROLL_FIELDS = ("roll_deg", "roll_score")
+
+# How log lines name each roll criterion.
+CRITERION_NAMES = {
+    "power": "solar power floor",
+    "star_tracker": "star tracker keepouts",
+    "trace": "NIRDA trace keepout",
+    "radiator": "radiator Sun keepout",
+}
 
 
 def get_best_roll_per_visit(
@@ -481,6 +489,118 @@ def _reduce(result: dict) -> dict:
     return result
 
 
+def check_roll(
+    model: Any,
+    coord: SkyCoord,
+    times: Any,
+    roll: float | None,
+    min_power_frac: float | None = None,
+) -> dict:
+    """``coord`` judged minute by minute at the one ``roll`` it flies.
+
+    For minutes the roll sweep did not score, such as additions in idle
+    time flying a roll chosen elsewhere: every boresight keepout, and each
+    roll criterion per its reaction ("drop" makes a failing minute not
+    visible; "warn" and "ignore" only report it). The solar power floor is
+    judged per minute, where the sweep judges a roll's mean over the
+    minutes it scores: at a fixed roll the power barely changes over an
+    observation, so every minute clearing the floor keeps the mean above it
+    too.
+
+    Parameters
+    ----------
+    model : pandoravisibility.Visibility
+        Keepout model.
+    coord : SkyCoord
+        Target.
+    times : Time
+        Minutes to judge.
+    roll : float or None
+        The roll flown, in degrees; None is the Sun-constrained attitude.
+    min_power_frac : float, optional
+        Solar power floor; None applies none.
+
+    Returns
+    -------
+    dict
+        ``visible`` (n_minutes,) bool, and from a roll table
+        ``failures``, ``metrics`` and ``reactions`` as for
+        :func:`search_roll` (the power metric per minute), plus the
+        ``trace_*`` fields. A model without ``get_roll_table``, or no roll,
+        gives ``visible`` from ``get_visibility`` and nothing to report.
+    """
+    if roll is None or not hasattr(model, "get_roll_table"):
+        visible = model.get_visibility(
+            coord, times, roll=None if roll is None else roll * u.deg
+        )["visible"]
+        return {
+            "visible": np.asarray(visible, dtype=bool),
+            "failures": {},
+            "metrics": {},
+            "reactions": {},
+        }
+    # Not pruned: every criterion is measured, so a "warn" one after a
+    # failing "drop" one is still reported.
+    table = model.get_roll_table(coord, times, rolls=roll * u.deg, prune=False)
+    result = _table_result(table, 0)
+    reaction = result["reactions"].get("power")
+    if min_power_frac is not None and reaction is not None:
+        power = np.asarray(table.solar[0], dtype=float)
+        result["metrics"]["power"] = power.copy()
+        result["failures"]["power"] = power < min_power_frac
+        if reaction == "drop":
+            result["visible"] = (
+                result["visible"] & ~result["failures"]["power"]
+            )
+    return result
+
+
+def describe_warnings(result: dict, counted: np.ndarray) -> list[str]:
+    """What a held roll fails among the criteria set to "warn".
+
+    Parameters
+    ----------
+    result : dict
+        From :func:`search_roll` or :func:`check_roll`.
+    counted : np.ndarray
+        (n_minutes,) bool, the minutes that matter (flown and visible).
+
+    Returns
+    -------
+    list of str
+        One ``"<criterion> (<detail>)"`` per failing criterion, in the
+        order of importance, e.g. ``"radiator Sun keepout (3 of 40
+        visible scheduled minutes, closest 52.0 deg)"``.
+    """
+    reactions = result.get("reactions", {})
+    counted = np.asarray(counted, dtype=bool)
+    lines = []
+    for name, fails in result.get("failures", {}).items():
+        bad = np.asarray(fails, dtype=bool) & counted
+        if reactions.get(name) != "warn" or not bad.any():
+            continue
+        worst = float(np.nanmin(result["metrics"][name][bad]))
+        if name == "power":
+            detail = f"solar power {worst:.2f}"
+        elif name == "trace":
+            detail = (
+                f"margin {worst:.1f} px, trace score "
+                f"{result.get('trace_score', np.nan):.2f}"
+            )
+        elif name == "radiator":
+            detail = (
+                f"{int(bad.sum())} of {int(counted.sum())} visible "
+                f"scheduled minutes, closest {worst:.1f} deg"
+            )
+        else:
+            detail = (
+                f"{int(bad.sum())} of {int(counted.sum())} visible "
+                "scheduled minutes"
+            )
+        lines.append(f"{CRITERION_NAMES.get(name, name)} ({detail})")
+    return lines
+
+
 def request_roll(
     model: Any,
     coord: SkyCoord,
@@ -488,13 +608,12 @@ def request_roll(
     *,
     roll_step: float = 1.0,
     min_power_frac: float | None = None,
-    log: Callable[[str], None] | None = None,
-    label: str = "",
 ) -> float | None:
     """The roll the search picks for ``coord`` over ``times``, for an addition.
 
-    None when ``times`` is empty or no roll sees the target. A roll
-    failing the NIRDA trace check is kept, with a warning to ``log``.
+    None when ``times`` is empty or no roll sees the target. What the roll
+    fails among the "warn" criteria is reported per placed observation
+    (:func:`check_roll`), not here.
     """
     if len(times) == 0:
         return None
@@ -510,11 +629,6 @@ def request_roll(
     roll = float(result["roll_deg"])
     if not np.isfinite(roll):
         return None
-    if not result.get("trace_ok", True) and log is not None:
-        log(
-            f"WARNING: ADD: {label}: roll {roll:.1f} deg fails the NIRDA "
-            "trace check (no passing roll sees the target); kept."
-        )
     return roll
 
 

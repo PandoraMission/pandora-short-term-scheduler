@@ -6,7 +6,10 @@ free time, judged with the TLE, keepouts and gap tolerances recorded in its
 header. ToOs are served in the order listed. Each ToO observation joins an
 existing visit and flies the standard keepouts (its name is added to the
 header's ``Occultation_Overrides``); it is ``VisitMain`` only in a visit that
-had no main target.
+had no main target. The radiator keepouts and roll reactions below replace
+the header's (set one to None to keep the header's): a criterion set to
+"drop" keeps a ToO off the minutes its roll fails, one set to "warn" is
+logged for each ToO observation whose roll fails it.
 
 Writes next to the input calendar: the new calendar with its revision
 incremented (``...-R004.xml`` -> ``...-R005.xml``, otherwise ``_R001``), its
@@ -27,6 +30,13 @@ target_name : str
 ra, dec : float or None
     Degrees, both or neither. None looks ``target_name`` up.
 priority : 0, 1 or 2
+    With align_on_transits, the observations during a predicted transit
+    (first to last contact, widened by its timing uncertainty) and the one
+    just before and just after it fly one priority higher, at most 2.
+replace_pri0 : bool
+    Let this ToO take time from priority-0 observations (dropping them, or
+    cutting them, dropped when under 8 min); each one is printed. False
+    (default): free time only.
 rois : list
     VISDA predefined ROIs, at most 9 including the target, which is always
     first: ``(ra, dec)`` in degrees or ``("name",)``. A first entry given
@@ -39,6 +49,8 @@ proper_motion_correction : bool
     observation's midpoint (Horizons as seen from Pandora, or the star's
     proper motion); otherwise they are fixed at the calendar's midpoint.
 min_obs_per_visit, max_obs_per_visit : int or None
+    Observations per visit window. A window where fewer than the minimum
+    fit gets none, with a warning; the other windows go ahead.
 obs_min_min, obs_max_min : float or None
     Observation length limits, minutes.
 visit_windows : list of (utc_start, utc_stop)
@@ -70,9 +82,22 @@ from ToO_helpers import add_targets_of_opportunity
 # A short-term calendar written by the short-term scheduler.
 calendar_path = Path("Path", "To", "Shortterm", "calendar-R001.xml")
 
-# Let ToOs take time from priority-0 observations (dropping them, or cutting
-# them, dropped when under 8 min); each one is printed. False: free time only.
-replace_pri0 = False
+# Radiator keepout: smallest angle between the radiator (body +X) and the Sun,
+# deg; 0 turns it off. ToOs fly the standard keepouts, so radiator_sun_min
+# judges them; the occultation angle is recorded in the header and applies to
+# the calendar's other non-main targets in its checks and plots.
+radiator_sun_min = 60
+occultation_radiator_sun_min = 90
+
+# What failing each roll criterion does, in order of importance (as in
+# run_scheduler_example.py): "drop" makes the failing minutes unusable;
+# "warn" allows them and logs a warning for each ToO observation whose roll
+# fails; "ignore" is "warn" without the warning. None keeps the header's.
+power_reaction = "drop"  # Roll constraint: the header's Min_Power_Frac
+star_tracker_reaction = "drop"  # Roll constraint: star-tracker keepouts
+trace_reaction = "warn"  # Roll constraint: NIRDA trace keep-out
+radiator_reaction = "warn"  # Roll constraint: radiator_sun_min
+radiator_occultation_reaction = "warn"  # occultation_radiator_sun_min
 
 # VISDA field diameter: every ROI must be within half of it of the target.
 VISDA_FOV_ARCMIN = 20.0
@@ -159,6 +184,7 @@ additional_ToOs = [
         "ra": 352.172951,
         "dec": -34.491418,
         "priority": 2,
+        "replace_pri0": False,
         "rois": [
             (352.172951, -34.491418),  # the main target is always first
             (352.214762, -34.367759),
@@ -196,9 +222,15 @@ add_targets_of_opportunity(
     toos=additional_ToOs,  # the ToO dicts, highest priority first
     default_vis=default_vis,  # VISDA payload for ToOs without their own
     default_nir=default_nir,  # NIRDA payload for ToOs without their own
-    replace_pri0=replace_pri0,  # ToOs may take priority-0 time
     fov_arcmin=VISDA_FOV_ARCMIN,  # ROIs must lie within half of this
     pass_data_volume_mb=pass_data_volume_mb,  # None: .diag passes "N/A"
     make_plots=make_plots,  # write the run_scheduler_example.py plots
     verbose=False,  # True: echo the run log's INFO lines to the console
+    radiator_sun_min=radiator_sun_min,
+    occultation_radiator_sun_min=occultation_radiator_sun_min,
+    power_reaction=power_reaction,
+    star_tracker_reaction=star_tracker_reaction,
+    trace_reaction=trace_reaction,
+    radiator_reaction=radiator_reaction,
+    radiator_occultation_reaction=radiator_occultation_reaction,
 )

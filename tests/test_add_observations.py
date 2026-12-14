@@ -29,7 +29,7 @@ from shortschedule.targets import (
     transit_windows,
 )
 from shortschedule.writer import XMLWriter
-from tests.doubles import answers_visibility
+from tests.doubles import ScriptedRollTable, answers_visibility
 from tests.test_occultation_keepout import TLE1, TLE2
 
 T0 = Time("2026-01-01T00:00:00", scale="utc")
@@ -388,7 +388,10 @@ def test_rois_and_overrides(tmp_path):
         "120.000000",
         "120.010000",
     ]
-    assert settings == {"Sun_Min_Deg": "91", "Occultation_Overrides": "X,TOO"}
+    # The roll criteria are covered by
+    # test_header_records_the_roll_criteria_applied.
+    assert settings["Sun_Min_Deg"] == "91"
+    assert settings["Occultation_Overrides"] == "X,TOO"
     assert proc._overrides_occultation("TOO")
 
 
@@ -618,3 +621,80 @@ def test_transit_windows_are_centered_and_cover_the_transit():
     narrow = transit_windows(ephemeris, star, start, stop, 2.0)[0]
     length = (narrow["stop"] - narrow["start"]).to_value(u.min)
     assert length == pytest.approx(180 + 2 * 10, abs=0.1)
+
+
+class _TableVis(ScriptedRollTable):
+    """A roll table, plus a roll search that sees everything at roll 0."""
+
+    @answers_visibility
+    def get_visibility(self, coord, times, roll):
+        return np.ones(len(times), dtype=bool)
+
+
+@pytest.mark.parametrize("reaction", ["drop", "warn"])
+def test_the_roll_criteria_hold_at_the_roll_a_too_flies(tmp_path, reaction):
+    """Roll 0 is under the power floor and its radiator fails 90-95. With
+    power on "drop" nothing is placed; with "warn" both parts are, and the
+    one holding the radiator failure says so too."""
+    proc = _processor()
+    proc.min_power_frac = 0.68
+    proc.visibility = _TableVis(
+        T0,
+        solar={0.0: 0.5},
+        radiator={0.0: lambda m: np.where((m >= 90) & (m <= 95), 50.0, 120.0)},
+        reactions={"power": reaction},
+    )
+    result = proc.add_observations(
+        _calendar(),
+        [_request([(80, 200)], max_duration_min=60)],
+        log_path=tmp_path / "run",
+    )
+    power = [m for m in proc.printed if "solar power floor" in m]
+    radiator = [m for m in proc.printed if "radiator Sun keepout" in m]
+    if reaction == "drop":
+        assert _added(result) == [] and power == [] and radiator == []
+        return
+    assert _added(result) == [("0001", 80, 140), ("0002", 140, 200)]
+    assert len(power) == 2 and len(radiator) == 1
+    assert all(
+        m.startswith("WARNING: ") and "| ADD: roll 0.0 deg" in m
+        for m in power + radiator
+    )
+    assert (
+        "(6 of 60 visible scheduled minutes, closest 50.0 deg)" in radiator[0]
+    )
+
+
+def test_header_records_the_roll_criteria_applied(tmp_path):
+    """The header keeps the calendar's settings but records the radiator
+    keepouts and reactions this processor applied, dropping a pre-v1.8.0
+    header's trace switches they replace."""
+    proc = _processor()
+    proc.visibility.radiator_sun_min = 45 * u.deg
+    proc.trace_reaction = "drop"
+    stamped = {}
+
+    def stamp(calendar, settings, **kwargs):
+        stamped.update(settings)
+        return calendar
+
+    proc._validate_and_stamp = stamp
+    calendar = _calendar()
+    calendar.metadata = {
+        "scheduler_settings": {
+            "Sun_Min_Deg": "91",
+            "Trace_Contamination_Tol": "0.001",
+            "Drop_Observations_Based_On_Trace": "False",
+        }
+    }
+    proc.add_observations(
+        calendar, [_request([(80, 200)])], log_path=tmp_path / "run"
+    )
+    assert stamped["Sun_Min_Deg"] == "91"
+    assert "Trace_Contamination_Tol" not in stamped
+    assert "Drop_Observations_Based_On_Trace" not in stamped
+    assert stamped["Radiator_Sun_Min_Deg"] == "45"
+    assert stamped["Occultation_Radiator_Sun_Min_Deg"] == "90"
+    assert stamped["Trace_Reaction"] == "drop"
+    assert stamped["Power_Reaction"] == "drop"
+    assert stamped["Radiator_Occultation_Reaction"] == "warn"

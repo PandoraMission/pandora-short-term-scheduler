@@ -1,8 +1,10 @@
 [tool.poetry]
 name = "shortschedule"
-version = "1.8.0"
+version = "1.8.1"
 description = ""
-authors = ["Tom Barclay <barclay.astro@gmail.com>"]
+authors = [
+    "Tom Barclay <barclay.astro@gmail.com>",
+    "Joe P. Renaud <joseph.p.renaud@nasa.gov>"]
 readme = "README.md"
 packages = [{include = "shortschedule", from = "src"}]
 license = "MIT"

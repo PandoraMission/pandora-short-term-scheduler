@@ -40,6 +40,9 @@ from .models import (  # BAD_NAME_SYMBOLS re-exported for existing imports
 from .nirda import NirdaData
 from .overhead import OverheadTiming
 from .roll import (
+    CRITERION_NAMES,
+    check_roll,
+    describe_warnings,
     gap_tolerable,
     get_best_roll_per_visit,
     held_roll,
@@ -1577,7 +1580,10 @@ class ScheduleProcessor:
         A slot is a run of whole idle minutes in the window where the
         target is visible at both ends of every minute, at the roll it
         would fly in the visit before and the visit after (whichever it
-        joins), at least
+        joins), with every roll criterion applied per its reaction
+        (``roll.check_roll``: a "drop" criterion, the power floor
+        included, makes a failing minute dark; a "warn" one the addition's
+        roll fails over its minutes is logged as a warning), at least
         ``high_priority_adds_min_duration`` and at most
         ``high_priority_adds_max_duration`` long. Requiring every minute
         means the start buffers hold without a separate check. Slots are
@@ -1685,14 +1691,11 @@ class ScheduleProcessor:
                     continue
                 roll = held_roll(visit, target, default=template.roll)
                 if roll not in at_roll:
-                    visible = np.asarray(
-                        model.get_visibility(
-                            coord,
-                            times,
-                            roll=None if roll is None else roll * u.deg,
-                        )["visible"],
-                        dtype=bool,
-                    )
+                    # Every roll criterion per its reaction, the power floor
+                    # included, which a fixed-roll get_visibility skips.
+                    visible = check_roll(
+                        model, coord, times, roll, self.min_power_frac
+                    )["visible"]
                     at_roll[roll] = visible[:-1] & visible[1:]
                 usable[target] &= ~need | at_roll[roll]
 
@@ -1827,6 +1830,7 @@ class ScheduleProcessor:
                     )
                     + f", payload from visit {source_visit}."
                 )
+                self._warn_added_roll(host.id, seq, "HIGH-PRI ADD")
             host.sequences.sort(key=lambda seq: seq.start_time)
 
         # The same 1 s edge pass as everything else, on the additions only.
@@ -1911,7 +1915,10 @@ class ScheduleProcessor:
           (``optimize_roll`` with ``roll_step`` and ``min_power_frac``) over
           the window's usable minutes, at the target's position at the
           window's midpoint.
-        - The slots: each run of usable minutes is split at the gaps the gap
+        - The slots: each run of usable minutes is judged at its roll with
+          every roll criterion per its reaction (``roll.check_roll``: a
+          "drop" criterion, the power floor included, makes a failing
+          minute dark), split at the gaps the gap
           tolerances do not cover (``_is_gap_tolerable``, as the scheduler
           trims), dark ends are removed, and it is cut into equal parts no
           longer than ``max_duration_min``, each starting at the first
@@ -1933,7 +1940,8 @@ class ScheduleProcessor:
           takes that roll if the target stays visible at it throughout, and
           is dropped with a warning if not. It is ``VisitMain`` only when its
           visit had no main target before this call (the first requested
-          target to join it).
+          target to join it). A roll criterion set to "warn" that its roll
+          fails over its minutes is logged as a warning.
 
         Minutes are usable when idle, and with ``replace_priority0`` also
         when only a priority-0 observation (not one added here) has them.
@@ -1949,7 +1957,10 @@ class ScheduleProcessor:
         reset); the ids are renumbered; and the validators and header are
         written as at the end of :meth:`process_calendar`. The header keeps
         the calendar's scheduler settings, with the new
-        ``Occultation_Overrides``.
+        ``Occultation_Overrides`` and the radiator keepouts and roll
+        reactions this processor applied (in place of a pre-v1.8.0
+        header's ``Trace_Contamination_Tol`` and
+        ``Drop_Observations_Based_On_Trace``).
 
         Parameters
         ----------
@@ -2145,6 +2156,20 @@ class ScheduleProcessor:
             (calendar.metadata or {}).get("scheduler_settings") or {}
         )
         settings["Occultation_Overrides"] = ",".join(overrides)
+        # The radiator keepouts and roll reactions the additions were judged
+        # by, which from_calendar overrides may have changed, replacing the
+        # trace switches of a header written before v1.8.0 (from_calendar
+        # would otherwise read Drop_Observations_Based_On_Trace over
+        # Trace_Reaction).
+        settings.pop("Trace_Contamination_Tol", None)
+        settings.pop("Drop_Observations_Based_On_Trace", None)
+        settings.update(
+            {
+                key: value
+                for key, value in self._roll_criteria_settings().items()
+                if value is not None
+            }
+        )
         return self._validate_and_stamp(
             result, settings, already_invalid=was_invalid
         )
@@ -2372,6 +2397,7 @@ class ScheduleProcessor:
                 + (" (VisitMain)" if seq.is_main else "")
                 + "."
             )
+            self._warn_added_roll(host.id, seq, "ADD")
         # A visit whose only priority 0 was replaced is left empty.
         calendar.visits = [
             visit for visit in calendar.visits if visit.sequences
@@ -2431,14 +2457,6 @@ class ScheduleProcessor:
                 raised.setdefault(k, label)
         return raised
 
-    # How the roll sweep log names each roll criterion.
-    _CRITERION_NAMES: ClassVar[dict[str, str]] = {
-        "power": "solar power floor",
-        "star_tracker": "star tracker keepouts",
-        "trace": "NIRDA trace keepout",
-        "radiator": "radiator Sun keepout",
-    }
-
     def _report_roll(self, visit_id: str, target: str, result: dict) -> bool:
         """Log what the roll criteria say of a target's held roll.
 
@@ -2462,7 +2480,7 @@ class ScheduleProcessor:
         reactions = result.get("reactions") or {
             "trace": getattr(self, "trace_reaction", "warn")
         }
-        names = self._CRITERION_NAMES
+        names = CRITERION_NAMES
         blocked_by = result.get("blocked_by", [])
         if blocked_by:
             best = result.get("trace_best_score", np.nan)
@@ -2493,33 +2511,46 @@ class ScheduleProcessor:
             )
             return False
         counted = result["scheduled"] & np.asarray(result["visible"])
-        for name, fails in result.get("failures", {}).items():
-            bad = fails & counted
-            if reactions.get(name) != "warn" or not bad.any():
-                continue
-            worst = float(np.nanmin(result["metrics"][name][bad]))
-            if name == "power":
-                detail = f"mean solar power {worst:.2f}"
-            elif name == "trace":
-                detail = (
-                    f"margin {worst:.1f} px, trace score "
-                    f"{result.get('trace_score', np.nan):.2f}"
-                )
-            elif name == "radiator":
-                detail = (
-                    f"{int(bad.sum())} of {int(counted.sum())} visible "
-                    f"scheduled minutes, closest {worst:.1f} deg"
-                )
-            else:
-                detail = (
-                    f"{int(bad.sum())} of {int(counted.sum())} visible "
-                    "scheduled minutes"
-                )
+        for line in describe_warnings(result, counted):
             self._print(
-                f"WARNING: {label}: roll {roll:.1f} deg fails the "
-                f"{names.get(name, name)} ({detail})."
+                f"WARNING: {label}: roll {roll:.1f} deg fails the {line}."
             )
         return False
+
+    def _warn_added_roll(
+        self, visit_id: str, seq: ObservationSequence, kind: str
+    ) -> None:
+        """Log what an added observation's roll fails among the "warn"
+        criteria, over its own minutes and under its own keepout model.
+
+        Parameters
+        ----------
+        visit_id : str
+            The visit it joined.
+        seq : ObservationSequence
+            The addition, with its roll set.
+        kind : str
+            Log tag, e.g. ``"ADD"`` or ``"HIGH-PRI ADD"``.
+        """
+        model = self._visibility_for(seq)
+        # Only a roll table reports criteria; without one there is nothing
+        # to warn about.
+        if seq.roll is None or not hasattr(model, "get_roll_table"):
+            return
+        n_minutes = max(1, int(np.rint(seq.duration.sec / 60.0)))
+        times = seq.start_time + np.arange(n_minutes) * u.min
+        result = check_roll(
+            model,
+            SkyCoord(seq.ra, seq.dec, unit="deg", frame="icrs"),
+            times,
+            seq.roll,
+            self.min_power_frac,
+        )
+        for line in describe_warnings(result, result["visible"]):
+            self._print(
+                f"WARNING: {self._seq_prefix(visit_id, seq)} | {kind}: roll "
+                f"{seq.roll:.1f} deg fails the {line}."
+            )
 
     def _request_roll(
         self, coord: SkyCoord, times: Any, label: str
@@ -2532,8 +2563,6 @@ class ScheduleProcessor:
             times,
             roll_step=self.roll_step,
             min_power_frac=self.min_power_frac,
-            log=self._print,
-            label=label,
         )
 
     def _request_slots(
@@ -2587,13 +2616,11 @@ class ScheduleProcessor:
                     roll=roll,
                 )
                 model = self._visibility_for(probe)
-                # At every edge, so a part's stop can be checked too.
-                visible = np.asarray(
-                    model.get_visibility(coord, edges, roll=roll * u.deg)[
-                        "visible"
-                    ],
-                    dtype=bool,
-                )
+                # At every edge, so a part's stop can be checked too; every
+                # roll criterion per its reaction, the power floor included.
+                visible = check_roll(
+                    model, coord, edges, roll, self.min_power_frac
+                )["visible"]
                 checks[key[a]] = (
                     model,
                     visible,
@@ -7051,6 +7078,45 @@ class ScheduleProcessor:
     # ------------------------------------------------------------------
     # Logging
     # ------------------------------------------------------------------
+    def _roll_criteria_settings(self) -> dict[str, str | None]:
+        """Header attributes for the radiator keepouts and roll reactions.
+
+        The radiator angles as applied (0 is off), the occultation one
+        being the nominal one when every target flies the nominal model,
+        and the five reactions.
+
+        Returns
+        -------
+        dict
+            Header attribute name to formatted value (None for a reaction
+            that is not set).
+        """
+        nominal = self.visibility
+        occultation = getattr(self, "occultation_visibility", None) or nominal
+
+        def angle(model):
+            value = getattr(model, "radiator_sun_min", None)
+            if value is None:
+                return "0"
+            return f"{float(getattr(value, 'value', value)):g}"
+
+        settings = {
+            "Radiator_Sun_Min_Deg": angle(nominal),
+            "Occultation_Radiator_Sun_Min_Deg": angle(occultation),
+        }
+        for name in (
+            "power",
+            "star_tracker",
+            "trace",
+            "radiator",
+            "radiator_occultation",
+        ):
+            # e.g. star_tracker -> Star_Tracker_Reaction
+            settings[f"{name.title()}_Reaction"] = getattr(
+                self, f"{name}_reaction", None
+            )
+        return settings
+
     def _settings_for_header(self) -> dict[str, str]:
         """The keepouts and tolerances this run actually applied.
 
@@ -7124,26 +7190,7 @@ class ScheduleProcessor:
             settings["Trace_NIRDA_ROI"] = (
                 f"{nominal.nirda_roi_x}x{nominal.nirda_roi_y}"
             )
-        # The radiator angles as applied (0 is off); the occultation one is
-        # the nominal one when every target flies the nominal model.
-        occultation = getattr(self, "occultation_visibility", None) or nominal
-        settings["Radiator_Sun_Min_Deg"] = (
-            angle(nominal, "radiator_sun_min") or "0"
-        )
-        settings["Occultation_Radiator_Sun_Min_Deg"] = (
-            angle(occultation, "radiator_sun_min") or "0"
-        )
-        for name in (
-            "power",
-            "star_tracker",
-            "trace",
-            "radiator",
-            "radiator_occultation",
-        ):
-            # e.g. star_tracker -> Star_Tracker_Reaction
-            settings[f"{name.title()}_Reaction"] = getattr(
-                self, f"{name}_reaction", None
-            )
+        settings.update(self._roll_criteria_settings())
         transit_on = bool(
             getattr(self, "transit_ephemerides", None)
             and getattr(self, "transit_duration_constraint_min", 0)

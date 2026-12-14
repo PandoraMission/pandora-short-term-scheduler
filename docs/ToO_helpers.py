@@ -563,6 +563,13 @@ def add_targets_of_opportunity(
     pass_data_volume_mb: float | None = None,
     make_plots: bool = True,
     verbose: bool = False,
+    radiator_sun_min: float | None = None,
+    occultation_radiator_sun_min: float | None = None,
+    power_reaction: str | None = None,
+    star_tracker_reaction: str | None = None,
+    trace_reaction: str | None = None,
+    radiator_reaction: str | None = None,
+    radiator_occultation_reaction: str | None = None,
 ) -> Path:
     """Add ``toos`` to a short-term calendar and write the next revision.
 
@@ -570,13 +577,45 @@ def add_targets_of_opportunity(
     ``.log`` / ``.errors.log``, ``.diag`` and (with ``make_plots``) the
     plots. Returns the new calendar's path. Whether each ToO may take
     priority-0 time is its own ``replace_pri0``.
+
+    The radiator keepouts and roll reactions are the ``ScheduleProcessor``
+    keywords of the same names. Each left None keeps the calendar header's
+    value (a header written before v1.8.0 has the radiator off); one given
+    replaces it, for the new observations and in the new header. ToOs fly
+    the standard keepouts, so ``radiator_sun_min`` and
+    ``radiator_reaction`` are the ones that judge them.
     """
     calendar_path = Path(calendar_path)
     output = next_revision_path(calendar_path)
     calendar = parse_science_calendar(str(calendar_path))
-    processor = ScheduleProcessor.from_calendar(calendar)
+    given = {
+        "radiator_sun_min": radiator_sun_min,
+        "occultation_radiator_sun_min": occultation_radiator_sun_min,
+        "power_reaction": power_reaction,
+        "star_tracker_reaction": star_tracker_reaction,
+        "trace_reaction": trace_reaction,
+        "radiator_reaction": radiator_reaction,
+        "radiator_occultation_reaction": radiator_occultation_reaction,
+    }
+    overrides = {
+        key: value for key, value in given.items() if value is not None
+    }
+    processor = ScheduleProcessor.from_calendar(calendar, **overrides)
     log = processor.start_run_log(calendar, log_path=output, verbose=verbose)
     log.info(f"ToO adder: {calendar_path.name} -> {output.name}")
+    log.info(
+        "ToO adder: radiator keepout "
+        f"{processor.radiator_sun_min} deg ({processor.radiator_reaction}), "
+        f"occultation {processor.occultation_radiator_sun_min} deg "
+        f"({processor.radiator_occultation_reaction}); power "
+        f"{processor.power_reaction}, star trackers "
+        f"{processor.star_tracker_reaction}, trace {processor.trace_reaction}"
+        + (
+            f" (replacing the header's: {', '.join(sorted(overrides))})"
+            if overrides
+            else " (from the header)"
+        )
+    )
     span = (processor.window_start, processor.window_end)
 
     requests = [

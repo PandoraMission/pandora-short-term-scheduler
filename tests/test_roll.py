@@ -8,6 +8,7 @@ visible, and that the roll lands on every sequence of the target.
 
 # Third-party
 import numpy as np
+import pytest
 from astropy import units as u
 from astropy.coordinates import SkyCoord
 from astropy.time import Time
@@ -17,10 +18,13 @@ from pandoravisibility.roll import RollCriterion, RollTable, select_roll
 # First-party/Local
 from shortschedule.models import ObservationSequence, Visit
 from shortschedule.roll import (
+    check_roll,
+    describe_warnings,
     fill_tolerated_gaps,
     get_best_roll_per_visit,
     held_roll,
 )
+from tests.doubles import ScriptedRollTable, answers_visibility
 
 T0 = Time("2026-07-16T00:00:00", scale="utc")
 
@@ -331,3 +335,113 @@ def test_held_roll_matches_cleaned_names():
     assert held_roll(visit, "HD_1") == 12.0
     assert held_roll(visit, "HD 2", default=-1.0) == -1.0
     assert held_roll(None, "HD 1") is None
+
+
+# ---------------------------------------------------------------------------
+# check_roll / describe_warnings: a target judged at the roll it flies
+# ---------------------------------------------------------------------------
+COORD = SkyCoord(10.0, 20.0, unit="deg")
+
+
+def _times(n=20):
+    return T0 + np.arange(n) * u.min
+
+
+@pytest.mark.parametrize("reaction", ["drop", "warn"])
+def test_check_roll_judges_the_power_floor_per_minute(reaction):
+    """The floor a fixed-roll get_visibility skips: "drop" makes every
+    minute under it dark, "warn" only reports it, with the per-minute
+    power as the metric."""
+    model = ScriptedRollTable(
+        T0, solar={30.0: 0.5}, reactions={"power": reaction}
+    )
+    result = check_roll(model, COORD, _times(), 30.0, min_power_frac=0.68)
+    assert result["failures"]["power"].all()
+    np.testing.assert_allclose(result["metrics"]["power"], 0.5)
+    assert bool(result["visible"].any()) == (reaction == "warn")
+    # Above the floor, or with no floor, nothing fails.
+    clear = check_roll(model, COORD, _times(), 30.0, min_power_frac=0.4)
+    assert clear["visible"].all() and not clear["failures"]["power"].any()
+    assert check_roll(model, COORD, _times(), 30.0)["visible"].all()
+    assert model.asked == [30.0, 30.0, 30.0]
+
+
+def test_check_roll_applies_each_criterion_per_its_reaction():
+    def radiator(minutes):
+        return np.where((minutes >= 5) & (minutes < 8), 50.0, 120.0)
+
+    warned = ScriptedRollTable(T0, radiator={30.0: radiator})
+    result = check_roll(warned, COORD, _times(), 30.0)
+    assert result["visible"].all()
+    np.testing.assert_array_equal(
+        np.flatnonzero(result["failures"]["radiator"]), [5, 6, 7]
+    )
+    assert describe_warnings(result, result["visible"]) == [
+        "radiator Sun keepout (3 of 20 visible scheduled minutes, closest "
+        "50.0 deg)"
+    ]
+    dropped = ScriptedRollTable(
+        T0, radiator={30.0: radiator}, reactions={"radiator": "drop"}
+    )
+    result = check_roll(dropped, COORD, _times(), 30.0)
+    np.testing.assert_array_equal(
+        np.flatnonzero(~result["visible"]), [5, 6, 7]
+    )
+    # Neither a "drop" failure nor an "ignore" one is a warning.
+    assert describe_warnings(result, np.ones(20, dtype=bool)) == []
+    ignored = ScriptedRollTable(
+        T0, radiator={30.0: radiator}, reactions={"radiator": "ignore"}
+    )
+    result = check_roll(ignored, COORD, _times(), 30.0)
+    assert describe_warnings(result, result["visible"]) == []
+    # Only the minutes counted are reported.
+    counted = np.zeros(20, dtype=bool)
+    counted[6] = True
+    result = check_roll(warned, COORD, _times(), 30.0)
+    assert describe_warnings(result, counted) == [
+        "radiator Sun keepout (1 of 1 visible scheduled minutes, closest "
+        "50.0 deg)"
+    ]
+
+
+def test_check_roll_without_a_roll_table_or_a_roll():
+    class _Plain:
+        @answers_visibility
+        def get_visibility(self, coord, times, roll):
+            self.roll = roll
+            return np.arange(len(times)) < 5
+
+    plain = _Plain()
+    result = check_roll(plain, COORD, _times(), 30.0, min_power_frac=0.9)
+    assert result["visible"].sum() == 5
+    assert plain.roll == 30.0 * u.deg
+    assert (
+        result["failures"] == {}
+        and describe_warnings(result, result["visible"]) == []
+    )
+    check_roll(plain, COORD, _times(), None)
+    assert plain.roll is None
+
+
+@pytest.mark.parametrize("radiator_reaction", ["drop", "warn"])
+def test_check_roll_matches_a_fixed_roll_query_on_a_real_model(
+    radiator_reaction,
+):
+    """With no power floor, the minutes check_roll keeps are the minutes a
+    fixed-roll get_visibility calls visible, the radiator per its reaction."""
+    model = Visibility(
+        TLE1,
+        TLE2,
+        use_trace_sweep=False,
+        radiator_sun_min=90 * u.deg,
+        roll_reactions={"radiator": radiator_reaction},
+    )
+    coord = SkyCoord(300.0, 10.0, unit="deg")
+    times = T0 + np.arange(300) * u.min
+    for roll in (0.0, 90.0, 200.0):
+        result = check_roll(model, coord, times, roll)
+        fixed = model.get_visibility(coord, times, roll=roll * u.deg)
+        np.testing.assert_array_equal(result["visible"], fixed["visible"])
+        np.testing.assert_allclose(
+            result["metrics"]["radiator"], fixed["radiator_sun_angle"]
+        )
