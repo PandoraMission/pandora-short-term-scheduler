@@ -698,3 +698,76 @@ def test_header_records_the_roll_criteria_applied(tmp_path):
     assert stamped["Trace_Reaction"] == "drop"
     assert stamped["Power_Reaction"] == "drop"
     assert stamped["Radiator_Occultation_Reaction"] == "warn"
+
+
+def test_a_request_with_its_own_keepouts_gets_its_own_model():
+    """A request's radiator keepout and reactions replace the nominal
+    model's in a copy of it; a request without them, or with the nominal
+    values, gets none. Unknown criteria and conflicting requests for one
+    target are refused."""
+    proc = ScheduleProcessor(TLE1, TLE2, refine_edges_to_second=False)
+    proc._print = lambda *a, **kw: None
+    nominal = proc.visibility
+    models = proc._request_models(
+        [
+            _request([(80, 200)], radiator_sun_min=30, target="OWN"),
+            _request(
+                [(80, 200)], roll_reactions={"trace": "drop"}, target="TR"
+            ),
+            _request([(80, 200)], target="PLAIN"),
+            _request(
+                [(80, 200)],
+                radiator_sun_min=60,
+                roll_reactions={"radiator": "warn", "power": None},
+                target="SAME",
+            ),
+        ]
+    )
+    assert sorted(models) == ["OWN", "TR"]
+    own, trace = models["OWN"], models["TR"]
+    assert own.radiator_sun_min.to_value(u.deg) == pytest.approx(30)
+    assert own.roll_reactions == nominal.roll_reactions
+    assert trace.radiator_sun_min == nominal.radiator_sun_min
+    assert trace.roll_reactions == {**nominal.roll_reactions, "trace": "drop"}
+    assert own.sun_min == nominal.sun_min
+    assert own.earthlimb_min == nominal.earthlimb_min
+
+    with pytest.raises(ValueError, match="unknown roll_reactions"):
+        proc._request_models(
+            [_request([(80, 200)], roll_reactions={"radiator_occ": "drop"})]
+        )
+    with pytest.raises(ValueError, match="different"):
+        proc._request_models(
+            [
+                _request([(80, 200)], radiator_sun_min=30),
+                _request([(200, 300)], radiator_sun_min=40),
+            ]
+        )
+
+
+def test_a_too_is_judged_by_its_own_model(tmp_path):
+    """The nominal model clears everything; the request's own model has its
+    roll under the power floor. With "drop" there nothing is placed, and
+    the own model stays set for the result's checks, then is restored when
+    a later call raises."""
+    proc = _processor()
+    proc.min_power_frac = 0.68
+    proc.visibility = _TableVis(T0)
+    own = _TableVis(T0, solar={0.0: 0.5}, reactions={"power": "drop"})
+    proc._request_models = lambda requests: {"TOO": own}
+    request = _request([(80, 200)], max_duration_min=60)
+    result = proc.add_observations(
+        _calendar(), [request], log_path=tmp_path / "run"
+    )
+    assert _added(result) == []
+    assert own.asked and proc.visibility.asked == []
+    probe = _seq("001", "TOO", 1, 80, 100)
+    assert proc._visibility_for(probe) is own
+    main = _seq("001", "A", 1, 0, 60, main=True)
+    assert proc._visibility_for(main) is proc.visibility
+
+    proc._request_models = lambda requests: {}
+    proc._place_requests = lambda *a, **kw: 1 / 0
+    with pytest.raises(ZeroDivisionError):
+        proc.add_observations(_calendar(), [request], log_path=tmp_path / "x")
+    assert proc._visibility_for(probe) is own

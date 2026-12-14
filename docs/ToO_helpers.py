@@ -63,7 +63,23 @@ TOO_DEFAULTS = {
     "align_on_transits": True,
     "lookup_transit_ephemeris": False,
     "transit_ephemeris": None,
+    "radiator_sun_min": None,
+    "power_reaction": None,
+    "star_tracker_reaction": None,
+    "trace_reaction": None,
+    "radiator_reaction": None,
 }
+
+#: ToO keys for its own roll reactions, and the criterion each sets.
+TOO_REACTION_KEYS = {
+    "power_reaction": "power",
+    "star_tracker_reaction": "star_tracker",
+    "trace_reaction": "trace",
+    "radiator_reaction": "radiator",
+}
+
+#: Values a reaction key may take (None keeps the calendar-wide one).
+REACTIONS = ("drop", "warn", "ignore")
 
 #: Most VISDA ROIs per observation, the target included.
 MAX_ROIS = 9
@@ -454,6 +470,22 @@ def build_request(
             f"{too['target_name']}: replace_pri0 must be True or False, got "
             f"{too['replace_pri0']!r}."
         )
+    for key in TOO_REACTION_KEYS:
+        if too[key] is not None and too[key] not in REACTIONS:
+            raise ValueError(
+                f"{too['target_name']}: {key} must be one of {REACTIONS} "
+                f"or None, got {too[key]!r}."
+            )
+    radiator_sun_min = too["radiator_sun_min"]
+    if radiator_sun_min is not None and not (
+        isinstance(radiator_sun_min, (int, float, np.number))
+        and not isinstance(radiator_sun_min, (bool, np.bool_))
+        and 0 <= radiator_sun_min <= 180
+    ):
+        raise ValueError(
+            f"{too['target_name']}: radiator_sun_min must be 0 to 180 deg "
+            f"or None, got {radiator_sun_min!r}."
+        )
     start, stop = calendar_span
     reference = start + (stop - start) / 2
     target = _target_source(too, calendar_span, reference, visibility, log)
@@ -501,6 +533,15 @@ def build_request(
         ),
         replace_priority0=bool(too["replace_pri0"]),
         priority_spans=transits,
+        radiator_sun_min=(
+            None if radiator_sun_min is None else float(radiator_sun_min)
+        ),
+        roll_reactions={
+            criterion: too[key]
+            for key, criterion in TOO_REACTION_KEYS.items()
+            if too[key] is not None
+        }
+        or None,
     )
 
 
@@ -583,7 +624,10 @@ def add_targets_of_opportunity(
     value (a header written before v1.8.0 has the radiator off); one given
     replaces it, for the new observations and in the new header. ToOs fly
     the standard keepouts, so ``radiator_sun_min`` and
-    ``radiator_reaction`` are the ones that judge them.
+    ``radiator_reaction`` are the ones that judge them. A ToO's own
+    ``radiator_sun_min`` and ``*_reaction`` keys, when not None, replace
+    these for that target only (in the run and its plots and ``.diag``,
+    not in the header).
     """
     calendar_path = Path(calendar_path)
     output = next_revision_path(calendar_path)

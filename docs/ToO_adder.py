@@ -6,10 +6,10 @@ free time, judged with the TLE, keepouts and gap tolerances recorded in its
 header. ToOs are served in the order listed. Each ToO observation joins an
 existing visit and flies the standard keepouts (its name is added to the
 header's ``Occultation_Overrides``); it is ``VisitMain`` only in a visit that
-had no main target. The radiator keepouts and roll reactions below replace
-the header's (set one to None to keep the header's): a criterion set to
-"drop" keeps a ToO off the minutes its roll fails, one set to "warn" is
-logged for each ToO observation whose roll fails it.
+had no main target. The radiator keepouts and roll reactions below replace the
+header's (set one to None to keep the header's): a criterion set to "drop"
+keeps a ToO off the minutes its roll fails, one set to "warn" is logged for
+each ToO observation whose roll fails it. A ToO can set its own (see below).
 
 Writes next to the input calendar: the new calendar with its revision
 incremented (``...-R004.xml`` -> ``...-R005.xml``, otherwise ``_R001``), its
@@ -68,6 +68,13 @@ lookup_transit_ephemeris : bool
 transit_ephemeris : dict
     period_days, period_uncertainty_days, transit_duration_hrs,
     transit_epoch_bjd (BJD_TDB), transit_epoch_uncertainty_days.
+radiator_sun_min : float or None
+    This ToO's radiator keepout, deg (0 for off). None: the
+    ``radiator_sun_min`` below.
+power_reaction, star_tracker_reaction, trace_reaction, radiator_reaction :
+    This ToO's "drop", "warn" or "ignore" for that roll criterion. None: the
+    value below. A ToO's own settings judge it in this run, its plots and
+    ``.diag``; the header records only the calendar-wide ones.
 """
 
 # Standard library
@@ -80,7 +87,19 @@ from ToO_helpers import add_targets_of_opportunity
 # Inputs - UPDATE ME between runs
 # ---------------------------------------------------------------------------
 # A short-term calendar written by the short-term scheduler.
-calendar_path = Path("Path", "To", "Shortterm", "calendar-R001.xml")
+calendar_path = Path(
+    "G:\\",
+    "Other computers",
+    "Joe Desktop",
+    "Work Documents",
+    "Organizations",
+    "NASA - Pandora",
+    "Short Term Scheduler",
+    "WY51-2026_12_14",
+    "shortterm",
+    "v2",
+    "PAN-SCICAL-SCI-20261209-VF-20261214-EX-20261221-R001.xml",
+)
 
 # Radiator keepout: smallest angle between the radiator (body +X) and the Sun,
 # deg; 0 turns it off. ToOs fly the standard keepouts, so radiator_sun_min
@@ -93,6 +112,7 @@ occultation_radiator_sun_min = 90
 # run_scheduler_example.py): "drop" makes the failing minutes unusable;
 # "warn" allows them and logs a warning for each ToO observation whose roll
 # fails; "ignore" is "warn" without the warning. None keeps the header's.
+# Each ToO below can set its own; None there uses these.
 power_reaction = "drop"  # Roll constraint: the header's Min_Power_Frac
 star_tracker_reaction = "drop"  # Roll constraint: star-tracker keepouts
 trace_reaction = "warn"  # Roll constraint: NIRDA trace keep-out
@@ -153,43 +173,22 @@ default_nir = {
 
 # The ToOs, highest priority first.
 additional_ToOs = [
-    # Titan, with Saturn as a second VISDA ROI, both followed through the
-    # week; three 6 h visits spread over the calendar.
     {
-        "target_name": "Titan",
+        "target_name": "WASP-12b",
+        "ra": 97.63663944625632,
+        "dec": 29.672244748867993,
         "priority": 1,
-        "rois": [("Titan",), ("Saturn",)],
-        # Override one VISDA setting: a copy of the defaults with larger
-        # star ROIs (128 px instead of 75). visible_properties replaces default_vis
-        "visible_properties": {**default_vis, "StarRoiDimension": 128},
-        "proper_motion_correction": True,
-        "obs_max_min": 90,
-        "align_on_transits": False,
-        "max_visits": 3,
-        "visit_window_hr": 6,
-    },
-    # Example transiting exoplanet, HD 209458 b.
-    # One visit per transit, ephemeris is pulled from the NASA Exoplanet Archive.
-    {
-        "target_name": "HD 209458 b",
-        "priority": 2,
-        "align_on_transits": True,
-        "lookup_transit_ephemeris": True,
-        "max_visits": 2,
-        "visit_window_hr": 6,
-    },
-    # Everything can also be hand written, for example TOI-181b
-    {
-        "target_name": "TOI-181b",
-        "ra": 352.172951,
-        "dec": -34.491418,
-        "priority": 2,
-        "replace_pri0": False,
+        "replace_pri0": True,
         "rois": [
-            (352.172951, -34.491418),  # the main target is always first
-            (352.214762, -34.367759),
-            (352.116772, -34.593103),
-            (352.042118, -34.548211),
+            (97.63663944625632, 29.672244748867993),
+            (97.69924980440979, 29.591604826032974),
+            (97.66589963250492, 29.627933727379887),
+            (97.76826282403648, 29.619755303706313),
+            (97.56733228442167, 29.562516546350498),
+            (97.70110488705778, 29.659932611442496),
+            (97.59422322602127, 29.74502860637638),
+            (97.58337549710839, 29.550845922351495),
+            (97.63285004108589, 29.707520872754248),
         ],
         "visible_properties": default_vis,
         "nirda_properties": default_nir,
@@ -201,16 +200,155 @@ additional_ToOs = [
         "visit_windows": None,
         "min_visits": 1,
         "max_visits": 3,
-        "visit_window_hr": 6,
+        "visit_window_hr": 12,
         "align_on_transits": True,
         "lookup_transit_ephemeris": False,
         "transit_ephemeris": {
-            "period_days": 4.532,
-            "period_uncertainty_days": 2e-06,
-            "transit_duration_hrs": 1.99,
-            "transit_epoch_bjd": 2458358.12,
-            "transit_epoch_uncertainty_days": 0.000265,
+            "period_days": 1.0914186656877711,
+            "period_uncertainty_days": 1.7e-08,
+            "transit_duration_hrs": 3.001,
+            "transit_epoch_bjd": 2459550.243149465,
+            "transit_epoch_uncertainty_days": 4.4e-05,
         },
+        "radiator_sun_min": None,  # None: radiator_sun_min above
+        "power_reaction": None,  # None: power_reaction above
+        "star_tracker_reaction": None,  # None: star_tracker_reaction above
+        "trace_reaction": None,  # None: trace_reaction above
+        "radiator_reaction": None,  # None: radiator_reaction above
+    },
+    {
+        "target_name": "TOI-500b",
+        "ra": 106.559709019139,
+        "dec": -47.58825835222553,
+        "priority": 1,
+        "replace_pri0": True,
+        "rois": [
+            (106.559709, -47.588258),
+            (106.571913, -47.699208),
+            (106.613130, -47.698085),
+            (106.554633, -47.616623),
+            (106.491516, -47.524414),
+            (106.514262, -47.462576),
+            (106.404714, -47.601471),
+            (106.547714, -47.515034),
+            (106.436090, -47.553057),
+        ],
+        "visible_properties": default_vis,
+        "nirda_properties": default_nir,
+        "proper_motion_correction": False,
+        "min_obs_per_visit": 5,
+        "max_obs_per_visit": None,
+        "obs_min_min": 8,
+        "obs_max_min": 90,
+        "visit_windows": None,
+        "min_visits": 1,
+        "max_visits": 5,
+        "visit_window_hr": 12,
+        "align_on_transits": True,
+        "lookup_transit_ephemeris": False,
+        "transit_ephemeris": {
+            "period_days": 0.5481579,
+            "period_uncertainty_days": 6e-7,
+            "transit_duration_hrs": 1.0,
+            "transit_epoch_bjd": 2458468.3917,
+            "transit_epoch_uncertainty_days": 0.0006,
+        },
+        "radiator_sun_min": None,  # None: radiator_sun_min above
+        "power_reaction": None,  # None: power_reaction above
+        "star_tracker_reaction": None,  # None: star_tracker_reaction above
+        "trace_reaction": None,  # None: trace_reaction above
+        "radiator_reaction": None,  # None: radiator_reaction above
+    },
+    {
+        "target_name": "BD_20_1790",
+        "ra": 110.93110838081984,
+        "dec": 20.41459924165961,
+        "priority": 0,
+        "replace_pri0": True,
+        "rois": [
+            (110.931108, 20.414599),
+            (110.885901, 20.519382),
+            (110.845896, 20.346351),
+            (110.912518, 20.419458),
+            (111.025062, 20.396644),
+            (110.876854, 20.316317),
+            (110.983470, 20.427195),
+            (110.920310, 20.538192),
+            (110.974096, 20.309612),
+        ],
+        "visible_properties": default_vis,
+        "nirda_properties": default_nir,
+        "proper_motion_correction": False,
+        "min_obs_per_visit": 1,
+        "max_obs_per_visit": None,
+        "obs_min_min": 8,
+        "obs_max_min": 90,
+        "visit_windows": None,
+        "min_visits": 1,
+        "max_visits": 5,
+        "visit_window_hr": 5,
+        "align_on_transits": False,
+        "lookup_transit_ephemeris": False,
+        "radiator_sun_min": None,  # None: radiator_sun_min above
+        "power_reaction": None,  # None: power_reaction above
+        "star_tracker_reaction": None,  # None: star_tracker_reaction above
+        "trace_reaction": None,  # None: trace_reaction above
+        "radiator_reaction": None,  # None: radiator_reaction above
+    },
+    {
+        "target_name": "Titan",
+        "priority": 1,
+        "replace_pri0": False,
+        "rois": [("Titan",), ("Saturn",)],
+        # Override one VISDA setting: a copy of the defaults with larger
+        # star ROIs (128 px instead of 75). visible_properties replaces default_vis
+        "visible_properties": {
+            **default_vis,
+            "StarRoiDimension": 128,
+            "FramesPerCoadd": 5,
+        },
+        "nirda_properties": default_nir,
+        "proper_motion_correction": True,
+        "obs_max_min": 90,
+        "align_on_transits": False,
+        "max_visits": 4,
+        "visit_window_hr": 0.75,
+        "visit_windows": [
+            ("2026-12-14T14:00", "2026-12-15T10:00")
+            # ("2026-12-13T12:00", "2026-12-13T23:59"),
+        ],
+        "radiator_sun_min": None,  # None: radiator_sun_min above
+        "power_reaction": None,  # None: power_reaction above
+        "star_tracker_reaction": None,  # None: star_tracker_reaction above
+        "trace_reaction": None,  # None: trace_reaction above
+        "radiator_reaction": None,  # None: radiator_reaction above
+    },
+    {
+        "target_name": "NGC_1433_SN",
+        "ra": 55.4812957143,
+        "dec": -47.2276078571,
+        "priority": 1,
+        "replace_pri0": False,
+        "align_on_transits": False,
+        "max_visits": 6,
+        "visit_window_hr": 2,
+        "rois": [
+            (55.4812957143, -47.2276078571),
+            (55.4812957143, -47.2059411904),
+            (55.502962381, -47.2276078571),
+            (55.502962381, -47.2059411904),
+        ],
+        "visible_properties": {
+            **default_vis,
+            "StarRoiDimension": 100,
+            "FramesPerCoadd": 5,
+        },
+        "nirda_properties": default_nir,
+        "radiator_sun_min": None,  # None: radiator_sun_min above
+        "power_reaction": None,  # None: power_reaction above
+        "star_tracker_reaction": None,  # None: star_tracker_reaction above
+        "trace_reaction": None,  # None: trace_reaction above
+        "radiator_reaction": None,  # None: radiator_reaction above
     },
 ]
 
@@ -226,6 +364,7 @@ add_targets_of_opportunity(
     pass_data_volume_mb=pass_data_volume_mb,  # None: .diag passes "N/A"
     make_plots=make_plots,  # write the run_scheduler_example.py plots
     verbose=False,  # True: echo the run log's INFO lines to the console
+    # The radiator keepouts and roll reactions; None keeps the header's.
     radiator_sun_min=radiator_sun_min,
     occultation_radiator_sun_min=occultation_radiator_sun_min,
     power_reaction=power_reaction,

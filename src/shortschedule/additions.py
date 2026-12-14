@@ -69,6 +69,15 @@ class ObservationRequest:
         Spans, such as predicted transits, flown one priority higher (at
         most 2): in each window, the observations overlapping a span, the
         last one before it and the first one after it.
+    radiator_sun_min : float or None
+        Radiator Sun keepout (deg, 0 for off) this target is judged by in
+        place of the processor's ``radiator_sun_min``. None keeps the
+        processor's.
+    roll_reactions : dict or None
+        Reactions (``"drop"``, ``"warn"`` or ``"ignore"``) this target is
+        judged by in place of the processor's, keyed by roll criterion:
+        ``"power"``, ``"star_tracker"``, ``"trace"``, ``"radiator"``. A
+        criterion left out, or None, keeps the processor's.
     """
 
     target: str
@@ -82,6 +91,8 @@ class ObservationRequest:
     max_duration_min: float | None = None
     replace_priority0: bool | None = None
     priority_spans: list[tuple[Time, Time]] = field(default_factory=list)
+    radiator_sun_min: float | None = None
+    roll_reactions: dict[str, str | None] | None = None
 
 
 def _set_child(parent: ET.Element, tag: str, text: str) -> ET.Element:

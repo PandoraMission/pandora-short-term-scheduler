@@ -535,6 +535,8 @@ class ScheduleProcessor:
         # for any constraint the caller left unset.
         _kw = {k: v for k, v in _kw.items() if v is not None}
         self.visibility = Visibility(tle_line1, tle_line2, **_kw)
+        # Kept so add_observations can build a request's own model.
+        self._visibility_kw = _kw
 
         # Targets other than their visit's main target may be held further
         # off the Earth limb, and keep the radiator further from the Sun,
@@ -1318,6 +1320,7 @@ class ScheduleProcessor:
             self.visibility,
             getattr(self, "occultation_visibility", None),
             getattr(self, "high_priority_adds_visibility", None),
+            *(getattr(self, "_request_visibility", None) or {}).values(),
         ):
             if not hasattr(model, "precompute_window") or any(
                 model is seen for seen in done
@@ -1907,7 +1910,11 @@ class ScheduleProcessor:
         calendar's ``Occultation_Overrides`` (not an earlier call's
         requests). They stay set after the call, so diagnostics and plots
         of the result judge it as flown, and are restored if the call
-        raises. Requests are served in order, so an
+        raises. A request with its own ``radiator_sun_min`` or
+        ``roll_reactions`` is judged, everywhere its target is, by a copy
+        of the nominal model with those replaced; those models are kept
+        and restored the same way. The header records the processor's
+        settings only. Requests are served in order, so an
         earlier one takes contested time. For each request, each of its
         windows in turn:
 
@@ -2005,10 +2012,7 @@ class ScheduleProcessor:
         )
         result = deepcopy(calendar)
         self._make_ids_unique(result)
-        starts = [s.start_time for v in result.visits for s in v.sequences]
-        stops = [s.stop_time for v in result.visits for s in v.sequences]
-        if starts:
-            self._share_precompute_window(min(starts), max(stops))
+        request_models = self._request_models(requests)
 
         # Requested targets keep the standard keepouts though never main.
         # Built afresh each call from the processor's own overrides, the
@@ -2039,13 +2043,20 @@ class ScheduleProcessor:
             self.occultation_overrides,
             getattr(self, "_occultation_override_names", frozenset()),
             added_before,
+            getattr(self, "_request_visibility", None),
         )
         self.occultation_overrides = overrides
         self._occultation_override_names = frozenset(cleaned)
         # What this call added (the calendar's and the requests'), so the
         # next call, perhaps on another calendar, can take it out again.
         self._request_override_names = frozenset(cleaned) - configured
+        # Requests with their own keepouts, kept like the overrides.
+        self._request_visibility = request_models
         try:
+            starts = [s.start_time for v in result.visits for s in v.sequences]
+            stops = [s.stop_time for v in result.visits for s in v.sequences]
+            if starts:
+                self._share_precompute_window(min(starts), max(stops))
             return self._place_requests(
                 calendar,
                 result,
@@ -2060,8 +2071,97 @@ class ScheduleProcessor:
                 self.occultation_overrides,
                 self._occultation_override_names,
                 self._request_override_names,
+                self._request_visibility,
             ) = previous
             raise
+
+    #: Roll criteria a request's ``roll_reactions`` may set.
+    _REQUEST_CRITERIA: ClassVar[tuple[str, ...]] = (
+        "power",
+        "star_tracker",
+        "trace",
+        "radiator",
+    )
+
+    def _request_models(
+        self, requests: list[ObservationRequest]
+    ) -> dict[str, Any]:
+        """Visibility models for the requests with their own keepouts.
+
+        A request's ``radiator_sun_min`` and ``roll_reactions`` replace the
+        nominal model's; every other keepout is the nominal one. A request
+        whose settings match the nominal model gets none.
+
+        Returns
+        -------
+        dict
+            Cleaned target name to its ``Visibility``.
+
+        Raises
+        ------
+        ValueError
+            For a criterion not in ``_REQUEST_CRITERIA``, for two requests
+            for one target with different settings, or when the processor
+            keeps no nominal keywords to build from.
+        """
+        models: dict[str, Any] = {}
+        settings: dict[str, Any] = {}
+        for request in requests:
+            reactions = {
+                name: reaction
+                for name, reaction in (request.roll_reactions or {}).items()
+                if reaction is not None
+            }
+            unknown = set(reactions) - set(self._REQUEST_CRITERIA)
+            if unknown:
+                raise ValueError(
+                    f"{request.target}: unknown roll_reactions "
+                    f"{sorted(unknown)}; expected "
+                    f"{list(self._REQUEST_CRITERIA)}."
+                )
+            own = (request.radiator_sun_min, tuple(sorted(reactions.items())))
+            name = self._clean_name(request.target)
+            if name in settings:
+                if settings[name] != own:
+                    raise ValueError(
+                        f"{request.target}: two requests give it different "
+                        "radiator_sun_min / roll_reactions."
+                    )
+                continue
+            settings[name] = own
+            if request.radiator_sun_min is None and not reactions:
+                continue
+            nominal = getattr(self, "_visibility_kw", None)
+            if nominal is None:
+                raise ValueError(
+                    f"{request.target}: its own radiator_sun_min / "
+                    "roll_reactions need a processor built by "
+                    "ScheduleProcessor()."
+                )
+            kw = dict(nominal)
+            if request.radiator_sun_min is not None:
+                kw["radiator_sun_min"] = self._to_deg(
+                    float(request.radiator_sun_min)
+                )
+            kw["roll_reactions"] = {
+                **(nominal.get("roll_reactions") or {}),
+                **reactions,
+            }
+            if kw == nominal:
+                continue
+            models[name] = Visibility(self.tle_line1, self.tle_line2, **kw)
+            radiator = kw.get("radiator_sun_min")
+            self._print(
+                f"ADD: {request.target}: judged with radiator keepout "
+                + ("N/A" if radiator is None else f"{radiator.value:g} deg")
+                + ", reactions "
+                + ", ".join(
+                    f"{criterion} {reaction}"
+                    for criterion, reaction in kw["roll_reactions"].items()
+                )
+                + " (the target's own; other keepouts nominal)."
+            )
+        return models
 
     def _place_requests(
         self,
@@ -2269,7 +2369,9 @@ class ScheduleProcessor:
                     rolls[m] = existing
             searched = candidate & np.isnan(rolls)
             if searched.any():
-                roll = self._request_roll(coord, minutes[searched], label)
+                roll = self._request_roll(
+                    request.target, coord, minutes[searched]
+                )
                 if roll is not None:
                     rolls[searched] = roll
                 else:
@@ -2553,12 +2655,16 @@ class ScheduleProcessor:
             )
 
     def _request_roll(
-        self, coord: SkyCoord, times: Any, label: str
+        self, target: str, coord: SkyCoord, times: Any
     ) -> float | None:
-        """:func:`~shortschedule.roll.request_roll` with this run's model
-        and settings."""
+        """:func:`~shortschedule.roll.request_roll` with ``target``'s model
+        (its own keepouts, else the nominal ones) and this run's
+        settings."""
+        model = (getattr(self, "_request_visibility", None) or {}).get(
+            self._clean_name(target), self.visibility
+        )
         return request_roll(
-            self.visibility,
+            model,
             coord,
             times,
             roll_step=self.roll_step,
@@ -3628,7 +3734,9 @@ class ScheduleProcessor:
         -------
         pandoravisibility.Visibility
             For a high-priority addition (``is_added``), the additions
-            model. Otherwise the occultation model when one is configured
+            model. For a target :meth:`add_observations` was given its own
+            keepouts for, that target's model. Otherwise the occultation
+            model when one is configured
             and this is neither its visit's main target nor named in
             ``occultation_overrides``, else the nominal model.
         """
@@ -3637,6 +3745,11 @@ class ScheduleProcessor:
                 getattr(self, "high_priority_adds_visibility", None)
                 or self.visibility
             )
+        own = (getattr(self, "_request_visibility", None) or {}).get(
+            self._clean_name(seq.target)
+        )
+        if own is not None:
+            return own
         occultation = getattr(self, "occultation_visibility", None)
         if (
             occultation is not None
