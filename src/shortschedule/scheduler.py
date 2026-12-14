@@ -203,6 +203,7 @@ class ScheduleProcessor:
         trace_reaction: str = "warn",
         radiator_reaction: str = "warn",
         radiator_occultation_reaction: str = "warn",
+        roll_warn_tolerance: float | None = None,
         target_list_dir: str | None = None,
         transit_middle_frac: float = 0.75,
         transit_duration_constraint_min: float = 15.0,
@@ -437,13 +438,24 @@ class ScheduleProcessor:
             ``min_power_frac`` (default "drop"), the star tracker keep-outs
             ("drop"), the NIRDA trace keep-out ("warn") and the radiator
             keep-out ("warn", and "warn" for the occultation model).
-            "drop" makes the failing minutes not visible, so no roll that
-            fails is chosen while another sees the target; a target that
-            no roll sees for these alone leaves its visit (and the visit if
-            that empties it), logged as a warning, before trimming and
-            growth so neighbors can use the time. "warn" only lowers a
-            roll's score and logs a warning when the roll held fails.
-            "ignore" is "warn" without the warning.
+            "drop" is a hard limit: the failing minutes are not visible, so
+            no roll that fails is chosen while another sees the target; a
+            target that no roll sees for these alone leaves its visit (and
+            the visit if that empties it), and an observation they cut at
+            the roll it flies is truncated to the minutes left, or dropped
+            when that is under ``min_sequence_duration`` (each a warning),
+            before trimming and growth so neighbors can use the time.
+            "warn" is a goal: the roll is chosen, criterion by criterion in
+            this order, to pass it over as much of the visible time as it
+            can (giving up at most ``roll_warn_tolerance`` of that time),
+            then to miss it by the least; a held roll that still fails is
+            logged as a warning. "ignore" leaves the criterion out of the
+            choice and the log.
+        roll_warn_tolerance : float, optional
+            Fraction of the most visible time a roll may give up to meet
+            the "warn" criteria (``pandoravisibility``
+            ``roll_warn_tolerance``). ``None`` (default) defers to
+            ``pandoravisibility`` (currently 0.05).
         target_list_dir : str or Path, optional
             A PandoraTargetList checkout (or its ``target_definition_files``
             directory) whose transit ephemerides switch on the transit
@@ -530,6 +542,7 @@ class ScheduleProcessor:
                 "trace": trace_reaction,
                 "radiator": radiator_reaction,
             },
+            roll_warn_tolerance=roll_warn_tolerance,
         )
         # Strip None entries so Visibility uses its own class-level defaults
         # for any constraint the caller left unset.
@@ -786,6 +799,7 @@ class ScheduleProcessor:
             "radiator_occultation_reaction",
             str,
         ),
+        "Roll_Warn_Tolerance": ("roll_warn_tolerance", float),
         "Transit_Middle_Frac": ("transit_middle_frac", float),
         "Transit_Duration_Constraint_Min": (
             "transit_duration_constraint_min",
@@ -3553,6 +3567,11 @@ class ScheduleProcessor:
                 for seq in visit.sequences
             }
 
+        # A "drop" criterion failing at the roll flown takes the minutes it
+        # fails: each observation it shortens is truncated to what is left,
+        # or dropped when that is under the minimum, with a warning.
+        working_calendar = self._truncate_to_drop_criteria(working_calendar)
+
         # Trim each observation back to the visible time it actually has:
         # first trailing dark minutes, then any dark stretch in the middle
         # (e.g. the target dipping below the Earth-limb keepout). Trimming
@@ -4101,6 +4120,153 @@ class ScheduleProcessor:
             return gap_length <= st_tol
 
         return False
+
+    def _truncate_to_drop_criteria(
+        self, calendar: ScienceCalendar
+    ) -> ScienceCalendar:
+        """Truncate or drop observations a "drop" roll criterion cuts.
+
+        Each observation is judged minute by minute at the roll it flies
+        (``roll.check_roll``). Its longest usable block is found twice: on
+        the boresight keepouts alone, and with every roll criterion set to
+        "drop" too. A dark stretch the gap tolerances accept counts as
+        usable wherever it falls, as in the trims (the start buffers judge
+        the opening later), so only failures the tolerances do not cover
+        count. Where the criteria make the block shorter, the observation
+        is truncated to the shorter block (a warning naming the criteria
+        and the minutes cut) or, when that is under
+        ``min_sequence_duration``, dropped (a warning), whatever its
+        priority: a "drop" criterion is a hard limit. Darkness from the
+        boresight alone is left to the trims that follow. Observations
+        with no roll, or judged by a model without a roll table, are
+        skipped.
+
+        Counted in the gap report as ``criteria_truncated`` and
+        ``criteria_dropped``.
+        """
+        working_cal = deepcopy(calendar)
+        dropped: set[tuple[str, str]] = set()
+        truncated = 0
+        min_minutes = int(np.rint(self.min_sequence_duration.sec / 60.0))
+        for visit in working_cal.visits:
+            for seq in list(visit.sequences):
+                model = self._visibility_for(seq)
+                n_minutes = int(np.rint(seq.duration.sec / 60.0))
+                if (
+                    seq.roll is None
+                    or n_minutes <= 0
+                    or not hasattr(model, "get_roll_table")
+                ):
+                    continue
+                coord = SkyCoord(seq.ra, seq.dec, frame="icrs", unit="deg")
+                times = seq.start_time + np.arange(n_minutes) * u.min
+                result = check_roll(
+                    model, coord, times, seq.roll, self.min_power_frac
+                )
+                visible = np.asarray(result["visible"], dtype=bool)
+                boresight = np.broadcast_to(
+                    np.asarray(
+                        result.get("boresight_visible", visible), dtype=bool
+                    ),
+                    visible.shape,
+                )
+
+                def block(mask):
+                    # The longest run of usable minutes: visible, or in a
+                    # gap the tolerances accept.
+                    usable = mask.copy()
+                    for gap_start, gap_end in self._find_nonvisible_gaps(mask):
+                        if self._is_gap_tolerable(
+                            coord,
+                            times,
+                            gap_start,
+                            gap_end - gap_start,
+                            roll=seq.roll,
+                            visibility=model,
+                        ):
+                            usable[gap_start:gap_end] = True
+                    edges = np.flatnonzero(
+                        np.diff(np.r_[0, usable.astype(int), 0])
+                    )
+                    runs = list(zip(edges[::2], edges[1::2]))
+                    if not runs:
+                        return None
+                    start, stop = max(runs, key=lambda run: run[1] - run[0])
+                    return int(start), int(stop)
+
+                before = block(boresight)
+                after = block(visible)
+                length_before = 0 if before is None else before[1] - before[0]
+                length_after = 0 if after is None else after[1] - after[0]
+                if length_after >= length_before:
+                    continue
+                failing = [
+                    name
+                    for name, reaction in result["reactions"].items()
+                    if reaction == "drop"
+                    and np.any(result["failures"][name] & boresight)
+                ]
+                names = " and ".join(
+                    CRITERION_NAMES.get(name, name) for name in failing
+                )
+                lost = int((boresight & ~visible).sum())
+                message = (
+                    f"{self._seq_prefix(visit.id, seq)} | DROP CRITERIA: "
+                    f"roll {seq.roll:.1f} deg fails the {names} on {lost} of "
+                    f"{n_minutes} min"
+                )
+                if length_after < min_minutes:
+                    self._print(
+                        f"WARNING: {message}; {length_after} usable min "
+                        f"left, under {min_minutes} min. Dropped."
+                    )
+                    dropped.add((visit.id, seq.id))
+                    continue
+                start, stop = after
+                trimmed = self._build_trimmed_sequence(seq, start, stop)
+                if trimmed is None:
+                    continue
+                if before[0] <= start and stop <= before[1]:
+                    cut = " and ".join(
+                        f"{n} min off the {end}"
+                        for n, end in (
+                            (start - before[0], "head"),
+                            (before[1] - stop, "tail"),
+                        )
+                        if n
+                    )
+                else:
+                    cut = f"minutes {start} to {stop} kept"
+                self._print(
+                    f"WARNING: {message}; truncated to {stop - start} of "
+                    f"its {length_before} usable min ({cut})."
+                )
+                working_cal.replace_sequence(visit.id, seq.id, trimmed)
+                self._note_timing(
+                    visit.id,
+                    seq.id,
+                    f"truncated to the minutes the {names} allow",
+                )
+                truncated += 1
+        if dropped:
+            for visit in working_cal.visits:
+                visit.sequences = [
+                    seq
+                    for seq in visit.sequences
+                    if (visit.id, seq.id) not in dropped
+                ]
+            working_cal.visits = [
+                visit for visit in working_cal.visits if visit.sequences
+            ]
+        if getattr(self, "gap_report", None):
+            summary = self.gap_report["processing_summary"]
+            summary["criteria_truncated"] = (
+                summary.get("criteria_truncated", 0) + truncated
+            )
+            summary["criteria_dropped"] = summary.get(
+                "criteria_dropped", 0
+            ) + len(dropped)
+        return working_cal
 
     def _trim_to_longest_visible_block(
         self, calendar: ScienceCalendar
@@ -7196,7 +7362,7 @@ class ScheduleProcessor:
 
         The radiator angles as applied (0 is off), the occultation one
         being the nominal one when every target flies the nominal model,
-        and the five reactions.
+        the five reactions, and the roll warn tolerance.
 
         Returns
         -------
@@ -7228,6 +7394,10 @@ class ScheduleProcessor:
             settings[f"{name.title()}_Reaction"] = getattr(
                 self, f"{name}_reaction", None
             )
+        tolerance = getattr(nominal, "roll_warn_tolerance", None)
+        settings["Roll_Warn_Tolerance"] = (
+            None if tolerance is None else f"{float(tolerance):g}"
+        )
         return settings
 
     def _settings_for_header(self) -> dict[str, str]:
@@ -7540,6 +7710,7 @@ class ScheduleProcessor:
                 "minutes_taken_from_lower_priority": 0,
                 "priority_0_dropped": 0,
                 "criteria_dropped": 0,
+                "criteria_truncated": 0,
                 "transit_changes_refused": 0,
                 "boundaries_clamped": 0,
                 "overlaps_repaired": 0,

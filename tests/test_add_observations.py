@@ -513,8 +513,10 @@ def test_header_round_trip_and_from_calendar(tmp_path):
         jupiter_min=5,
         st1_earthlimb_min=20,
         st2_earthlimb_min=14,
+        roll_warn_tolerance=0.1,
     )
     settings = proc._settings_for_header()
+    assert settings["Roll_Warn_Tolerance"] == "0.1"
     assert settings["Mars_Min_Deg"] == "30"
     assert settings["Jupiter_Min_Deg"] == "5"
     assert settings["ST1_Earthlimb_Min_Deg"] == "20"
@@ -541,6 +543,7 @@ def test_header_round_trip_and_from_calendar(tmp_path):
     assert rebuilt._settings_for_header() == settings
     assert rebuilt.visibility.st2_earthlimb_min.to_value(u.deg) == 14
     assert rebuilt.visibility.mars_min.to_value(u.deg) == 30
+    assert rebuilt.visibility.roll_warn_tolerance == 0.1
     assert rebuilt.occultation_overrides == ["Titan", "TOI-5349"]
     assert rebuilt.earthlimb_gap_tolerance_start_buffer == 7.5
     assert rebuilt.st_gap_tolerance == 16

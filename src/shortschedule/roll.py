@@ -236,6 +236,7 @@ def search_roll(
             table,
             usable(table, table.visible()),
             getattr(model, "roll_duration_tolerance", 0.0),
+            getattr(model, "roll_warn_tolerance", None),
         )
         if row is not None:
             return {**_table_result(table, row), "blocked_by": []}
