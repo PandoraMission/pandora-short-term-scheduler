@@ -28,7 +28,12 @@ from shortschedule.visualizer import ScheduleVisualizer
 # ---------------------------------------------------------------------------
 # Inputs — UPDATE ME between runs
 # ---------------------------------------------------------------------------
-xml_file_path = Path("Path", "To", "Longterm", "calendar.xml")
+xml_file_path = Path(
+    "Path",
+    "To",
+    "Longterm",
+    "calendar.xml"
+)
 
 # Base name (without extension) used to label the output plots, e.g.
 # "Pandora_science_calendar".
