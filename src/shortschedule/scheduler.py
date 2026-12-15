@@ -445,17 +445,21 @@ class ScheduleProcessor:
             the roll it flies is truncated to the minutes left, or dropped
             when that is under ``min_sequence_duration`` (each a warning),
             before trimming and growth so neighbors can use the time.
-            "warn" is a goal: the roll is chosen, criterion by criterion in
-            this order, to pass it over as much of the visible time as it
-            can (giving up at most ``roll_warn_tolerance`` of that time),
-            then to miss it by the least; a held roll that still fails is
-            logged as a warning. "ignore" leaves the criterion out of the
-            choice and the log.
+            "warn" lets the failing minutes count but lowers the roll's
+            quality by how far it misses; a held roll that still fails is
+            logged as a warning. "ignore" does not check the criterion at
+            all. Power and the star trackers are pass/fail; the trace and
+            the radiator are also scored on how far they clear their
+            keepouts (the trace weighted 1.2 to the radiator's 1), whatever
+            their reaction, and the roll with the most visible time, each
+            minute counted up to ``roll_warn_tolerance`` more for that
+            quality, is held.
         roll_warn_tolerance : float, optional
-            Fraction of the most visible time a roll may give up to meet
-            the "warn" criteria (``pandoravisibility``
-            ``roll_warn_tolerance``). ``None`` (default) defers to
-            ``pandoravisibility`` (currently 0.05).
+            Fraction of its visible time the best trace and radiator
+            quality is worth over the worst (``pandoravisibility``
+            ``roll_warn_tolerance``): the most time a roll gives up for
+            them. ``None`` (default) defers to ``pandoravisibility``
+            (currently 0.05).
         target_list_dir : str or Path, optional
             A PandoraTargetList checkout (or its ``target_definition_files``
             directory) whose transit ephemerides switch on the transit

@@ -29,10 +29,16 @@ from shortschedule.visualizer import ScheduleVisualizer
 # Inputs — UPDATE ME between runs
 # ---------------------------------------------------------------------------
 xml_file_path = Path(
-    "Path",
-    "To",
-    "Longterm",
-    "calendar.xml"
+    "G:\\",
+    "Other computers",
+    "Joe Desktop",
+    "Work Documents",
+    "Organizations",
+    "NASA - Pandora",
+    "Short Term Scheduler",
+    "WY52_2026-12-21",
+    "longterm",
+    "Pandora_science_calendar.xml"
 )
 
 # Base name (without extension) used to label the output plots, e.g.
@@ -41,20 +47,20 @@ calendar_name = xml_file_path.stem
 
 # Observing window: the short-term schedule is built starting at ``window_start``
 # and spanning ``window_duration_days``.
-window_start = Time("2026-11-23T00:00:00Z")
+window_start = Time("2026-12-21T00:00:00Z")
 window_duration_days = 7.0
 
 # Whether the visibility Gantt also paints the prescribed roll of each
 # observation on the lower half of its bar, with a colorbar.
-plot_rolls = False
+plot_rolls = True
 
 # Spacecraft two-line element set (TLE) describing the orbit used for
 # visibility, power, and gap calculations. Refresh this for each new run.
 new_tle1 = (
-    "1 67395U 26004AJ  26320.26168606  .00000672  00000-0  78625-4 0  9997"
+    "1 67395U 26004AJ  26348.23053743  .00000414  00000-0  50684-4 0  9998"
 )
 new_tle2 = (
-    "2 67395  97.8127 316.6539 0005210   5.0283 355.0985 14.88269058 45897"
+    "2 67395  97.8129 344.2174 0003831 251.8474 108.2325 14.88298717 50055"
 )
 
 # ---------------------------------------------------------------------------
@@ -92,12 +98,13 @@ scheduler = ScheduleProcessor(
     use_trace_sweep=True,  # judge every roll on the NIRDA trace keep-out (neighbor stars' traces too close to the target's). Needs the gaiaoffline database.
     nirda_roi_x=80,  # NIRDA ROI columns (across the dispersion) the trace check counts light in
     nirda_roi_y=256,  # NIRDA ROI rows (along the dispersion) the trace check counts light in
-    # What failing each roll criterion does, in order of importance: "drop" makes the failing minutes not visible (a target no roll sees for these alone leaves its visit, with a warning); "warn" only lowers the roll's score and logs a warning when the roll flown fails; "ignore" is "warn" without the warning.
+    # What failing each roll criterion does: "drop" is a hard limit: the failing minutes are not visible (a target no roll sees for these alone leaves its visit; an observation they cut is truncated to the minutes left, or dropped under 8 min; each a warning); "warn" lets them count but lowers the roll's quality, and logs a warning when the roll flown still fails; "ignore" skips the check. Power and star trackers are pass/fail; the trace and radiator are also scored on how far they clear their keepouts (trace 1.2, radiator 1).
     power_reaction="drop",  # Roll constraint: min_power_frac
     star_tracker_reaction="drop",  # Roll constraint: star-tracker keepouts
     trace_reaction="warn",  # Roll constraint: NIRDA trace keep-out
     radiator_reaction="warn",  # Roll constraint: radiator_sun_min
     radiator_occultation_reaction="warn",  # Roll constraint: occultation_radiator_sun_min
+    roll_warn_tolerance=0.05,  # fraction of its visible time the best trace/radiator quality is worth: the most time a roll gives up for them
     target_list_dir=Path(
         "C:\\", "Gits", "PandoraTargetList_og"
     ),  # PandoraTargetList checkout whose transit ephemerides hold priority-2 observations to their transits; None turns this off

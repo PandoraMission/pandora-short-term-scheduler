@@ -155,8 +155,9 @@ def test_scored_minutes_are_scheduled_plus_margin():
         _minutes(call["times"])[scheduled],
         np.concatenate([np.arange(0, 10), np.arange(60, 70)]),
     )
-    # 20 margin minutes, so a scheduled minute outweighs all of them.
-    np.testing.assert_array_equal(call["weights"], np.where(scheduled, 21, 1))
+    # 20 margin minutes, each worth at most twice its weight, so a
+    # scheduled minute outweighs all of them.
+    np.testing.assert_array_equal(call["weights"], np.where(scheduled, 41, 1))
 
 
 def test_without_margin_every_minute_weighs_one():
@@ -318,7 +319,7 @@ def test_the_table_path_holds_the_roll_select_roll_picks():
         weights=np.ones(300, dtype=int),
     )
     usable = fill_tolerated_gaps(table, table.visible(), np.zeros(300), 16, 6)
-    row = select_roll(table, usable, model.roll_duration_tolerance)
+    row = select_roll(table, usable, rate=model.roll_warn_tolerance)
     assert row is not None
     assert result["roll_deg"] == (table.roll_degs[row] + 180) % 360 - 180
     assert visit.sequences[0].roll == result["roll_deg"]

@@ -95,11 +95,12 @@ calendar_path = Path(
     "Organizations",
     "NASA - Pandora",
     "Short Term Scheduler",
-    "WY51-2026_12_14",
+    "WY52_2026-12-21",
     "shortterm",
-    "v2",
-    "PAN-SCICAL-SCI-20261209-VF-20261214-EX-20261221-R001.xml",
+    "v1_dropOcs",
+    "PAN-SCICAL-SCI-20261214-VF-20261221-EX-20261228-R001.xml",
 )
+
 
 # Radiator keepout: smallest angle between the radiator (body +X) and the Sun,
 # deg; 0 turns it off. ToOs fly the standard keepouts, so radiator_sun_min
@@ -110,14 +111,15 @@ occultation_radiator_sun_min = 90
 
 # What failing each roll criterion does, in order of importance (as in
 # run_scheduler_example.py): "drop" makes the failing minutes unusable;
-# "warn" allows them and logs a warning for each ToO observation whose roll
-# fails; "ignore" is "warn" without the warning. None keeps the header's.
+# "warn" allows them, the roll being chosen to avoid them where it can, and
+# logs a warning for each ToO observation whose roll fails; "ignore" leaves
+# the criterion out. None keeps the header's.
 # Each ToO below can set its own; None there uses these.
 power_reaction = "drop"  # Roll constraint: the header's Min_Power_Frac
 star_tracker_reaction = "drop"  # Roll constraint: star-tracker keepouts
 trace_reaction = "warn"  # Roll constraint: NIRDA trace keep-out
 radiator_reaction = "warn"  # Roll constraint: radiator_sun_min
-radiator_occultation_reaction = "warn"  # occultation_radiator_sun_min
+radiator_occultation_reaction = "drop"  # occultation_radiator_sun_min
 
 # VISDA field diameter: every ROI must be within half of it of the target.
 VISDA_FOV_ARCMIN = 20.0
@@ -195,12 +197,12 @@ additional_ToOs = [
         "proper_motion_correction": False,
         "min_obs_per_visit": 1,
         "max_obs_per_visit": None,
-        "obs_min_min": 8,
+        "obs_min_min": 11,
         "obs_max_min": 90,
         "visit_windows": None,
         "min_visits": 1,
-        "max_visits": 3,
-        "visit_window_hr": 12,
+        "max_visits": 5,
+        "visit_window_hr": 16,
         "align_on_transits": True,
         "lookup_transit_ephemeris": False,
         "transit_ephemeris": {
@@ -238,7 +240,7 @@ additional_ToOs = [
         "proper_motion_correction": False,
         "min_obs_per_visit": 5,
         "max_obs_per_visit": None,
-        "obs_min_min": 8,
+        "obs_min_min": 11,
         "obs_max_min": 90,
         "visit_windows": None,
         "min_visits": 1,
@@ -281,12 +283,12 @@ additional_ToOs = [
         "proper_motion_correction": False,
         "min_obs_per_visit": 1,
         "max_obs_per_visit": None,
-        "obs_min_min": 8,
+        "obs_min_min": 11,
         "obs_max_min": 90,
         "visit_windows": None,
         "min_visits": 1,
-        "max_visits": 5,
-        "visit_window_hr": 5,
+        "max_visits": 6,
+        "visit_window_hr": 6,
         "align_on_transits": False,
         "lookup_transit_ephemeris": False,
         "radiator_sun_min": None,  # None: radiator_sun_min above
@@ -307,14 +309,17 @@ additional_ToOs = [
             "StarRoiDimension": 128,
             "FramesPerCoadd": 5,
         },
-        "nirda_properties": default_nir,
+        "nirda_properties": {
+            **default_nir,
+            "SC_Groups": 6
+        },
         "proper_motion_correction": True,
         "obs_max_min": 90,
         "align_on_transits": False,
         "max_visits": 4,
         "visit_window_hr": 0.75,
         "visit_windows": [
-            ("2026-12-14T14:00", "2026-12-15T10:00")
+            ("2026-12-22T15:00", "2026-12-23T04:00")
             # ("2026-12-13T12:00", "2026-12-13T23:59"),
         ],
         "radiator_sun_min": None,  # None: radiator_sun_min above
@@ -349,6 +354,443 @@ additional_ToOs = [
         "star_tracker_reaction": None,  # None: star_tracker_reaction above
         "trace_reaction": None,  # None: trace_reaction above
         "radiator_reaction": None,  # None: radiator_reaction above
+    },
+    # CALSPEC flux standards, J 5.6 to 13.7, brightest first, from
+    # PandoraTargetList target_definition_files (monitoring-standard).
+    # Positions are the J2016 ones moved by proper motion to 2026-12-24
+    # 12:00; ROIs 2-9 are the file's ROI_coord. NIRDA takes the file's
+    # readout scheme on top of default_nir. No CALSPEC star in the list
+    # falls between J 9.3 and 12.7. _CAL keeps the names apart from the
+    # same stars flown as occultation targets.
+    {
+        "target_name": "HD_14943_CAL",
+        # CALSPEC, J 5.59; NIRDA all_frames_24
+        "ra": 35.728079,
+        "dec": -51.091631,
+        "priority": 0,
+        "replace_pri0": False,
+        "rois": [
+            (35.728079, -51.091631),
+            (35.557184, -51.018434),
+            (35.86601, -51.071158),
+            (35.919973, -51.120962),
+            (35.732412, -51.010855),
+            (35.737049, -51.039136),
+            (35.67127, -50.996938),
+            (35.778741, -50.997756),
+            (35.827008, -51.044966),
+        ],
+        "visible_properties": default_vis,
+        "nirda_properties": {
+            **default_nir,
+            "SC_DropFrames2": 0,
+            "SC_ReadFrames": 24,
+            "SC_Groups": 6,
+        },
+        "proper_motion_correction": False,
+        "min_obs_per_visit": 1,
+        "max_obs_per_visit": 4,
+        "obs_min_min": 11,
+        "obs_max_min": 30,
+        # Sun angle under 91 deg after 2026-12-23
+        "visit_windows": [("2026-12-21T00:00", "2026-12-23T07:00")],
+        "align_on_transits": False,
+        "lookup_transit_ephemeris": False,
+        "radiator_sun_min": None,  # None: radiator_sun_min above
+        "power_reaction": None,  # None: power_reaction above
+        "star_tracker_reaction": None,  # None: star_tracker_reaction above
+        "trace_reaction": "drop",  # None: trace_reaction above
+        "radiator_reaction": "drop",  # None: radiator_reaction above
+    },
+    {
+        "target_name": "HD_37962_CAL",
+        # CALSPEC, J 6.68; NIRDA samp_4_3
+        "ra": 85.216002,
+        "dec": -31.353844,
+        "priority": 0,
+        "replace_pri0": False,
+        "rois": [
+            (85.216002, -31.353844),
+            (85.204284, -31.402107),
+            (85.248861, -31.430944),
+            (85.094669, -31.383147),
+            (85.109814, -31.398184),
+            (85.128928, -31.28956),
+            (85.291525, -31.371719),
+            (85.281038, -31.455233),
+            (85.150233, -31.298157),
+        ],
+        "visible_properties": default_vis,
+        "nirda_properties": {
+            **default_nir,
+            "SC_Groups": 6,
+        },
+        "proper_motion_correction": False,
+        "min_obs_per_visit": 1,
+        "max_obs_per_visit": 4,
+        "obs_min_min": 11,
+        "obs_max_min": 30,
+        "min_visits": 1,
+        "max_visits": 2,
+        "visit_window_hr": 24,
+        "align_on_transits": False,
+        "lookup_transit_ephemeris": False,
+        "radiator_sun_min": None,  # None: radiator_sun_min above
+        "power_reaction": None,  # None: power_reaction above
+        "star_tracker_reaction": None,  # None: star_tracker_reaction above
+        "trace_reaction": "drop",  # None: trace_reaction above
+        "radiator_reaction": "drop",  # None: radiator_reaction above
+    },
+    {
+        "target_name": "HD_38949_CAL",
+        # CALSPEC, J 6.75; NIRDA samp_4_3
+        "ra": 87.083328,
+        "dec": -24.464114,
+        "priority": 0,
+        "replace_pri0": False,
+        "rois": [
+            (87.083328, -24.464114),
+            (86.985019, -24.384859),
+            (87.137851, -24.407922),
+            (87.053262, -24.474506),
+            (87.068486, -24.417572),
+            (87.139292, -24.574896),
+            (87.180493, -24.542294),
+            (87.216397, -24.50575),
+            (87.120674, -24.383955),
+        ],
+        "visible_properties": default_vis,
+        "nirda_properties": {
+            **default_nir,
+            "SC_Groups": 6,
+        },
+        "proper_motion_correction": False,
+        "min_obs_per_visit": 1,
+        "max_obs_per_visit": 4,
+        "obs_min_min": 11,
+        "obs_max_min": 30,
+        "min_visits": 1,
+        "max_visits": 2,
+        "visit_window_hr": 24,
+        "align_on_transits": False,
+        "lookup_transit_ephemeris": False,
+        "radiator_sun_min": None,  # None: radiator_sun_min above
+        "power_reaction": None,  # None: power_reaction above
+        "star_tracker_reaction": None,  # None: star_tracker_reaction above
+        "trace_reaction": "drop",  # None: trace_reaction above
+        "radiator_reaction": "drop",  # None: radiator_reaction above
+    },
+    {
+        "target_name": "HD_84937_CAL",
+        # CALSPEC, J 7.36; NIRDA samp_4_6
+        "ra": 147.236642,
+        "dec": 13.738457,
+        "priority": 0,
+        "replace_pri0": False,
+        "rois": [
+            (147.236642, 13.738457),
+            (147.345815, 13.726448),
+            (147.176171, 13.774047),
+            (147.150899, 13.815238),
+            (147.138475, 13.76723),
+            (147.259768, 13.817489),
+            (147.278608, 13.699029),
+            (147.301695, 13.696133),
+            (147.220279, 13.853389),
+        ],
+        "visible_properties": default_vis,
+        "nirda_properties": {
+            **default_nir,
+            "SC_Groups": 6,
+        },
+        "proper_motion_correction": False,
+        "min_obs_per_visit": 1,
+        "max_obs_per_visit": 4,
+        "obs_min_min": 11,
+        "obs_max_min": 30,
+        "min_visits": 1,
+        "max_visits": 2,
+        "visit_window_hr": 24,
+        "align_on_transits": False,
+        "lookup_transit_ephemeris": False,
+        "radiator_sun_min": None,  # None: radiator_sun_min above
+        "power_reaction": None,  # None: power_reaction above
+        "star_tracker_reaction": None,  # None: star_tracker_reaction above
+        "trace_reaction": "drop",  # None: trace_reaction above
+        "radiator_reaction": "drop",  # None: radiator_reaction above
+    },
+    {
+        "target_name": "HD_93521_CAL",
+        # CALSPEC, J 7.50; NIRDA samp_4_6
+        "ra": 162.097968,
+        "dec": 37.570317,
+        "priority": 0,
+        "replace_pri0": False,
+        "rois": [
+            (162.097968, 37.570317),
+            (162.017487, 37.569312),
+            (162.066692, 37.658515),
+            (162.23805, 37.503445),
+            (162.228083, 37.524402),
+            (162.088236, 37.528596),
+            (162.021626, 37.545906),
+            (161.94491, 37.577121),
+            (162.033657, 37.591868),
+        ],
+        "visible_properties": default_vis,
+        "nirda_properties": {
+            **default_nir,
+            "SC_Groups": 6,
+        },
+        "proper_motion_correction": False,
+        "min_obs_per_visit": 1,
+        "max_obs_per_visit": 4,
+        "obs_min_min": 11,
+        "obs_max_min": 30,
+        "min_visits": 1,
+        "max_visits": 2,
+        "visit_window_hr": 24,
+        "align_on_transits": False,
+        "lookup_transit_ephemeris": False,
+        "radiator_sun_min": None,  # None: radiator_sun_min above
+        "power_reaction": None,  # None: power_reaction above
+        "star_tracker_reaction": None,  # None: star_tracker_reaction above
+        "trace_reaction": "drop",  # None: trace_reaction above
+        "radiator_reaction": "drop",  # None: radiator_reaction above
+    },
+    {
+        "target_name": "BD_21_0607_CAL",
+        # CALSPEC, J 8.16; NIRDA samp_4_6
+        "ra": 63.65143,
+        "dec": 22.348921,
+        "priority": 0,
+        "replace_pri0": False,
+        "rois": [
+            (63.65143, 22.348921),
+            (63.62749, 22.451645),
+            (63.705861, 22.302981),
+            (63.720731, 22.46308),
+            (63.545263, 22.408237),
+            (63.516508, 22.352705),
+            (63.781666, 22.360308),
+            (63.609866, 22.385266),
+            (63.708916, 22.444965),
+        ],
+        "visible_properties": default_vis,
+        "nirda_properties": {
+            **default_nir,
+            "SC_Groups": 6,
+        },
+        "proper_motion_correction": False,
+        "min_obs_per_visit": 1,
+        "max_obs_per_visit": 4,
+        "obs_min_min": 11,
+        "obs_max_min": 30,
+        "min_visits": 1,
+        "max_visits": 2,
+        "visit_window_hr": 24,
+        "align_on_transits": False,
+        "lookup_transit_ephemeris": False,
+        "radiator_sun_min": None,  # None: radiator_sun_min above
+        "power_reaction": None,  # None: power_reaction above
+        "star_tracker_reaction": None,  # None: star_tracker_reaction above
+        "trace_reaction": "drop",  # None: trace_reaction above
+        "radiator_reaction": "drop",  # None: radiator_reaction above
+    },
+    {
+        "target_name": "BD_54_1216_CAL",
+        # CALSPEC, J 8.62; NIRDA samp_4_6
+        "ra": 124.843613,
+        "dec": 54.081298,
+        "priority": 0,
+        "replace_pri0": False,
+        "rois": [
+            (124.843613, 54.081298),
+            (125.007994, 54.148802),
+            (124.907228, 54.143704),
+            (124.868864, 53.994758),
+            (124.980609, 54.059642),
+            (124.742287, 54.138495),
+            (125.008401, 53.998489),
+            (124.745881, 54.165946),
+            (124.738268, 54.068261),
+        ],
+        "visible_properties": default_vis,
+        "nirda_properties": {
+            **default_nir,
+            "SC_Groups": 6,
+        },
+        "proper_motion_correction": False,
+        "min_obs_per_visit": 1,
+        "max_obs_per_visit": 4,
+        "obs_min_min": 11,
+        "obs_max_min": 30,
+        "min_visits": 1,
+        "max_visits": 2,
+        "visit_window_hr": 24,
+        "align_on_transits": False,
+        "lookup_transit_ephemeris": False,
+        "radiator_sun_min": None,  # None: radiator_sun_min above
+        "power_reaction": None,  # None: power_reaction above
+        "star_tracker_reaction": None,  # None: star_tracker_reaction above
+        "trace_reaction": "drop",  # None: trace_reaction above
+        "radiator_reaction": "drop",  # None: radiator_reaction above
+    },
+    {
+        "target_name": "HD_55677_CAL",
+        # CALSPEC, J 9.24; NIRDA samp_4_6
+        "ra": 108.630354,
+        "dec": 13.860168,
+        "priority": 0,
+        "replace_pri0": False,
+        "rois": [
+            (108.630354, 13.860168),
+            (108.553765, 13.844083),
+            (108.574577, 13.914976),
+            (108.729481, 13.800514),
+            (108.545804, 13.799869),
+            (108.636535, 13.948818),
+            (108.675844, 13.751868),
+            (108.636717, 13.885452),
+            (108.724664, 13.825088),
+        ],
+        "visible_properties": default_vis,
+        "nirda_properties": {
+            **default_nir,
+            "SC_Groups": 6,
+        },
+        "proper_motion_correction": False,
+        "min_obs_per_visit": 1,
+        "max_obs_per_visit": 4,
+        "obs_min_min": 11,
+        "obs_max_min": 30,
+        "min_visits": 1,
+        "max_visits": 2,
+        "visit_window_hr": 24,
+        "align_on_transits": False,
+        "lookup_transit_ephemeris": False,
+        "radiator_sun_min": None,  # None: radiator_sun_min above
+        "power_reaction": None,  # None: power_reaction above
+        "star_tracker_reaction": None,  # None: star_tracker_reaction above
+        "trace_reaction": "drop",  # None: trace_reaction above
+        "radiator_reaction": "drop",  # None: radiator_reaction above
+    },
+    {
+        "target_name": "WD0148_467_CAL",
+        # CALSPEC, J 12.77; NIRDA samp_4_6
+        "ra": 28.012393,
+        "dec": 47.002762,
+        "priority": 0,
+        "replace_pri0": False,
+        "rois": [
+            (28.012393, 47.002762),
+            (27.904679, 47.086681),
+            (27.981254, 47.026946),
+            (28.015708, 46.936232),
+            (28.010013, 47.028184),
+            (27.854886, 46.970087),
+            (28.071662, 46.905477),
+            (27.952134, 46.902535),
+            (27.909241, 47.04267),
+        ],
+        "visible_properties": default_vis,
+        "nirda_properties": {
+            **default_nir,
+            "SC_Groups": 6,
+        },
+        "proper_motion_correction": False,
+        "min_obs_per_visit": 1,
+        "max_obs_per_visit": 4,
+        "obs_min_min": 11,
+        "obs_max_min": 30,
+        "min_visits": 1,
+        "max_visits": 2,
+        "visit_window_hr": 24,
+        "align_on_transits": False,
+        "lookup_transit_ephemeris": False,
+        "radiator_sun_min": None,  # None: radiator_sun_min above
+        "power_reaction": None,  # None: power_reaction above
+        "star_tracker_reaction": None,  # None: star_tracker_reaction above
+        "trace_reaction": "drop",  # None: trace_reaction above
+        "radiator_reaction": "drop",  # None: radiator_reaction above
+    },
+    {
+        "target_name": "WD0227_050_CAL",
+        # CALSPEC, J 13.28; NIRDA samp_4_6
+        "ra": 37.569861,
+        "dec": 5.263899,
+        "priority": 0,
+        "replace_pri0": False,
+        "rois": [
+            (37.569861, 5.263899),
+            (37.498123, 5.374257),
+            (37.649494, 5.290558),
+            (37.623556, 5.232836),
+            (37.53263, 5.190738),
+            (37.678449, 5.321462),
+            (37.532751, 5.144297),
+            (37.594327, 5.197206),
+            (37.472317, 5.248582),
+        ],
+        "visible_properties": default_vis,
+        "nirda_properties": {
+            **default_nir,
+            "SC_Groups": 6,
+        },
+        "proper_motion_correction": False,
+        "min_obs_per_visit": 1,
+        "max_obs_per_visit": 4,
+        "obs_min_min": 11,
+        "obs_max_min": 30,
+        "min_visits": 1,
+        "max_visits": 2,
+        "visit_window_hr": 24,
+        "align_on_transits": False,
+        "lookup_transit_ephemeris": False,
+        "radiator_sun_min": None,  # None: radiator_sun_min above
+        "power_reaction": None,  # None: power_reaction above
+        "star_tracker_reaction": None,  # None: star_tracker_reaction above
+        "trace_reaction": "drop",  # None: trace_reaction above
+        "radiator_reaction": "drop",  # None: radiator_reaction above
+    },
+    {
+        "target_name": "GD_71_CAL",
+        # CALSPEC, J 13.73; NIRDA samp_4_6
+        "ra": 88.115681,
+        "dec": 15.885712,
+        "priority": 0,
+        "replace_pri0": False,
+        "rois": [
+            (88.115681, 15.885712),
+            (88.049045, 15.916328),
+            (88.079504, 15.942066),
+            (88.102221, 15.939626),
+            (88.166457, 15.984296),
+            (88.024856, 15.86644),
+            (88.151587, 15.826091),
+            (88.089751, 15.849167),
+            (88.003077, 15.864161),
+        ],
+        "visible_properties": default_vis,
+        "nirda_properties": {
+            **default_nir,
+            "SC_Groups": 6,
+        },
+        "proper_motion_correction": False,
+        "min_obs_per_visit": 1,
+        "max_obs_per_visit": 4,
+        "obs_min_min": 11,
+        "obs_max_min": 30,
+        "min_visits": 1,
+        "max_visits": 2,
+        "visit_window_hr": 24,
+        "align_on_transits": False,
+        "lookup_transit_ephemeris": False,
+        "radiator_sun_min": None,  # None: radiator_sun_min above
+        "power_reaction": None,  # None: power_reaction above
+        "star_tracker_reaction": None,  # None: star_tracker_reaction above
+        "trace_reaction": "drop",  # None: trace_reaction above
+        "radiator_reaction": "drop",  # None: radiator_reaction above
     },
 ]
 

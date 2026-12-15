@@ -5,10 +5,11 @@ targets in that visit, and the same target in other visits, are solved on
 their own. The roll is judged by ``pandoravisibility``: its roll table
 (``Visibility.get_roll_table``) scores every candidate roll at every
 minute, and ``pandoravisibility.roll.select_roll`` holds the one seeing the
-most, then scoring best. This module decides which minutes are scored and
-how much each counts, which keepout model applies, and which dark minutes
-the scheduler would keep anyway (tolerated gaps), so the roll is chosen on
-the visibility the observation will actually have.
+most, each minute counted up to ``roll_warn_tolerance`` more for how far
+the trace and the radiator clear their keepouts. This module decides which
+minutes are scored and how much each counts, which keepout model applies,
+and which dark minutes the scheduler would keep anyway (tolerated gaps), so
+the roll is chosen on the visibility the observation will actually have.
 
 A visibility model without ``get_roll_table`` (a duck-typed stand-in that
 only answers ``get_visibility``) is searched with
@@ -56,10 +57,10 @@ def get_best_roll_per_visit(
 
     The minutes scored are every scheduled minute of the target in this
     visit plus ``growth_margin_minutes`` on each side of each observation.
-    Scheduled minutes weigh ``n_margin + 1`` and margin minutes 1, so the
-    roll is first the one with the most visible scheduled minutes, then
-    among those the one keeping the most margin minutes visible: growth
-    minutes only ever break ties. A dark stretch inside an observation's
+    Scheduled minutes weigh ``2 * n_margin + 1`` and margin minutes 1, so
+    one scheduled minute outweighs every margin minute even at their best
+    trace and radiator quality: growth minutes never cost the scheduled
+    ones. A dark stretch inside an observation's
     scored minutes that the gap tolerances would keep counts as visible
     (:func:`fill_tolerated_gaps`).
 
@@ -121,7 +122,9 @@ def get_best_roll_per_visit(
         offsets = np.concatenate(offsets)
         scheduled = np.concatenate(scheduled)
         times = origin + offsets * u.min
-        weights = np.where(scheduled, int((~scheduled).sum()) + 1, 1)
+        # Every scheduled minute outweighs all the margin minutes together,
+        # even with the margin at its best quality (worth at most twice).
+        weights = np.where(scheduled, 2 * int((~scheduled).sum()) + 1, 1)
 
         model = visibility
         if (
@@ -235,8 +238,7 @@ def search_roll(
         row = select_roll(
             table,
             usable(table, table.visible()),
-            getattr(model, "roll_duration_tolerance", 0.0),
-            getattr(model, "roll_warn_tolerance", None),
+            rate=getattr(model, "roll_warn_tolerance", 0.0),
         )
         if row is not None:
             return {**_table_result(table, row), "blocked_by": []}
@@ -431,7 +433,7 @@ def _table_result(table: Any, row: int) -> dict:
     visible = table.visible()[row]
     counted = np.where(visible, table.sample_weights, 0).astype(float)
     roll_score = (
-        float((table.composite([row])[0] * counted).sum() / counted.sum())
+        float((table.quality([row])[0] * counted).sum() / counted.sum())
         if counted.sum() > 0
         else np.nan
     )
