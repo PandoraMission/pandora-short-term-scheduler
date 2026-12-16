@@ -22,6 +22,30 @@ from astropy.time import Time
 
 from .models import ObservationSequence, ScienceCalendar, Visit
 
+# Meta attributes that describe the calendar itself rather than the
+# scheduler settings it was built under.
+_NON_SETTING_META = frozenset(
+    {
+        "Short_Term_Scheduler_Version",
+        "Pandora_Visibility_Version",
+        "Valid_From",
+        "Expires",
+        "Created",
+        "Delivery_Id",
+        "Total_Visits",
+        "Total_Sequences",
+        "Calendar_Status",
+        "TLE_Line1",
+        "TLE_Line2",
+        "Calendar_Weights",
+        "Ephemeris",
+        "Keepout_Angles",
+        "Observation_Sequence_Duration_hrs_max",
+        "Observation_Sequence_Duration_hrs",
+        "Removed_Sequences_Shorter_Than_min",
+    }
+)
+
 
 def parse_science_calendar(
     xml_path: str, verbose: bool = False
@@ -82,6 +106,19 @@ def parse_science_calendar(
             "delivery_id": meta.get("Delivery_Id"),
             "source_path": str(xml_path),
         }
+        # A short-term calendar also records the TLE it was built with, its
+        # status and the scheduler settings it ran under
+        # (``ScheduleProcessor.from_calendar`` rebuilds a processor from
+        # them); writing the calendar back keeps them.
+        if meta.get("TLE_Line1") is not None:
+            metadata["tle_line1"] = meta.get("TLE_Line1")
+            metadata["tle_line2"] = meta.get("TLE_Line2")
+            metadata["calendar_status"] = meta.get("Calendar_Status")
+            metadata["scheduler_settings"] = {
+                name: value
+                for name, value in meta.attrib.items()
+                if name not in _NON_SETTING_META
+            }
         if verbose:
             print(
                 f"Calendar valid from {metadata['valid_from']} to {metadata['expires']}"

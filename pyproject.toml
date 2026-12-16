@@ -1,8 +1,10 @@
 [tool.poetry]
 name = "shortschedule"
-version = "1.7.0"
+version = "1.8.1"
 description = ""
-authors = ["Tom Barclay <barclay.astro@gmail.com>"]
+authors = [
+    "Tom Barclay <barclay.astro@gmail.com>",
+    "Joe P. Renaud <joseph.p.renaud@nasa.gov>"]
 readme = "README.md"
 packages = [{include = "shortschedule", from = "src"}]
 license = "MIT"
@@ -14,7 +16,7 @@ numpy = "^2.1.0"
 pandas = "^2.2.3"
 appdirs = "^1.4.4"
 astropy = "^7.1.1"
-pandoravisibility = ">=2.1.0,<2.2.0"
+pandoravisibility = ">=2.2.0,<2.3.0"
 requests = "^2.32.5"
 tqdm = "^4.66.0"
 cmasher = "^1.9.2"

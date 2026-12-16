@@ -263,6 +263,24 @@ class TestSettingsInTheHeader:
 
         assert meta["Occultation_Earthlimb_Min_Deg"] == "54"
 
+    def test_radiator_and_reactions_are_written(self, tmp_path):
+        meta = self._meta(
+            tmp_path,
+            ScheduleProcessor(
+                TLE1, TLE2, trace_reaction="drop", radiator_reaction="ignore"
+            ),
+        )
+
+        assert meta["Radiator_Sun_Min_Deg"] == "60"
+        assert meta["Occultation_Radiator_Sun_Min_Deg"] == "90"
+        assert meta["Power_Reaction"] == "drop"
+        assert meta["Star_Tracker_Reaction"] == "drop"
+        assert meta["Trace_Reaction"] == "drop"
+        assert meta["Radiator_Reaction"] == "ignore"
+        assert meta["Radiator_Occultation_Reaction"] == "warn"
+        assert "Trace_Contamination_Tol" not in meta
+        assert "Drop_Observations_Based_On_Trace" not in meta
+
     def test_status_reaches_the_header(self, tmp_path):
         scheduler = ScheduleProcessor(TLE1, TLE2)
         processed = _process(tmp_path, scheduler)
@@ -283,3 +301,44 @@ class TestSettingsInTheHeader:
         meta = ET.parse(path).getroot().find(f"{NAMESPACE}Meta").attrib
 
         assert "Sun_Min_Deg" not in meta
+
+
+class TestHeaderBeforeV180:
+    """``from_calendar`` on a header written before the radiator keepout."""
+
+    def _processor(self, **settings):
+        calendar = ScienceCalendar(
+            metadata={
+                "tle_line1": TLE1,
+                "tle_line2": TLE2,
+                "valid_from": "2026-07-16T00:00:00",
+                "expires": "2026-07-17T00:00:00",
+                "scheduler_settings": {"Mars_Min_Deg": "0", **settings},
+            },
+            visits=[],
+        )
+        return ScheduleProcessor.from_calendar(calendar)
+
+    def test_the_radiator_is_off(self):
+        processor = self._processor()
+
+        assert processor.visibility.radiator_sun_min.to_value(u.deg) == 0
+        assert processor.occultation_visibility is None
+
+    def test_the_trace_drop_switch_becomes_a_reaction(self):
+        dropped = self._processor(Drop_Observations_Based_On_Trace="True")
+        kept = self._processor(Drop_Observations_Based_On_Trace="False")
+
+        assert dropped.trace_reaction == "drop"
+        assert kept.trace_reaction == "warn"
+
+    def test_settings_written_since_v180_are_read_back(self):
+        processor = self._processor(
+            Radiator_Sun_Min_Deg="45",
+            Occultation_Radiator_Sun_Min_Deg="80",
+            Radiator_Reaction="drop",
+        )
+
+        assert processor.radiator_sun_min == 45
+        assert processor.occultation_radiator_sun_min == 80
+        assert processor.visibility.roll_reactions["radiator"] == "drop"

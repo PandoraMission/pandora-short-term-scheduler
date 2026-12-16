@@ -275,11 +275,31 @@ class TestChoosingTheMainTarget:
 class TestModelConstruction:
     """What the second Visibility is built with."""
 
-    def test_absent_by_default(self):
-        scheduler = ScheduleProcessor(TLE1, TLE2, **NOMINAL)
+    def test_absent_when_nothing_differs(self):
+        scheduler = ScheduleProcessor(
+            TLE1, TLE2, occultation_radiator_sun_min=60, **NOMINAL
+        )
 
         assert scheduler.occultation_visibility is None
         assert scheduler.occultation_earthlimb_min is None
+
+    def test_by_default_only_the_radiator_differs(self):
+        """90 deg for the radiator against 60, the limb unchanged."""
+        scheduler = ScheduleProcessor(TLE1, TLE2, **NOMINAL)
+        nominal, strict = (
+            scheduler.visibility,
+            scheduler.occultation_visibility,
+        )
+
+        assert nominal.radiator_sun_min.to_value(u.deg) == 60
+        assert strict.radiator_sun_min.to_value(u.deg) == 90
+        for attribute in (
+            "earthlimb_day_min",
+            "earthlimb_night_min",
+            "use_dynamic_earthlimb",
+        ):
+            assert getattr(strict, attribute) == getattr(nominal, attribute)
+        assert strict.roll_reactions == nominal.roll_reactions
 
     def test_the_old_name_is_gone(self):
         with pytest.raises(TypeError):
@@ -386,7 +406,9 @@ class TestModelSelection:
 
     @pytest.mark.parametrize("is_main", [True, False])
     def test_unconfigured_means_one_model_for_everyone(self, is_main):
-        scheduler = ScheduleProcessor(TLE1, TLE2, **NOMINAL)
+        scheduler = ScheduleProcessor(
+            TLE1, TLE2, occultation_radiator_sun_min=60, **NOMINAL
+        )
         seq = _seq("s0", "A", 0)
         seq.is_main = is_main
 

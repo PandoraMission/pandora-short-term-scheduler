@@ -21,7 +21,7 @@ from astropy.time import Time
 # First-party/Local
 from shortschedule.models import ObservationSequence, ScienceCalendar, Visit
 from shortschedule.scheduler import ScheduleProcessor
-from tests.doubles import answers_visibility
+from tests.doubles import ScriptedRollTable, answers_visibility
 from tests.test_occultation_keepout import TLE1, TLE2
 
 T0 = Time("2026-01-01T00:00:00", scale="utc")
@@ -574,3 +574,81 @@ def test_header():
         high_priority_adds_exclude=["Titan", "NGC_1433_SN"],
     )._settings_for_header()
     assert excluded["High_Priority_Adds_Exclude"] == "Titan,NGC_1433_SN"
+
+
+# ---------------------------------------------------------------------------
+# The roll criteria at the roll an addition flies
+# ---------------------------------------------------------------------------
+def _two_rolls_calendar():
+    """A at roll 30 in 0001 and roll 50 in 0002, B (priority 0) between."""
+    calendar = ScienceCalendar(
+        metadata={},
+        visits=[
+            Visit(
+                id="0001",
+                sequences=[
+                    _seq("001", "A", 1, 0, 20, ra=10.0, roll=30.0),
+                    _seq("002", "B", 0, 20, 40, ra=50.0, roll=5.0),
+                ],
+            ),
+            Visit(
+                id="0002",
+                sequences=[_seq("001", "A", 2, 100, 130, ra=10.0, roll=50.0)],
+            ),
+        ],
+    )
+    for visit in calendar.visits:
+        visit.sequences[0].is_main = True
+    return calendar
+
+
+@pytest.mark.parametrize("reaction", ["drop", "warn"])
+def test_the_power_floor_holds_at_the_roll_an_addition_flies(reaction):
+    """Roll 50 is under the floor. With power on "drop" no minute needing
+    it is usable: not the gap (both neighbors' rolls) nor after 0002. With
+    "warn" those additions are made, each with a warning."""
+    proc = _processor({}, min_power_frac=0.68)
+    proc.high_priority_adds_visibility = ScriptedRollTable(
+        T0, solar={30.0: 0.9, 50.0: 0.5}, reactions={"power": reaction}
+    )
+    calendar = _two_rolls_calendar()
+    proc._add_high_priority_observations(calendar)
+    added = _added(calendar)
+    warnings = [m for m in proc.printed if "solar power floor" in m]
+    if reaction == "drop":
+        assert added == {} and warnings == []
+    else:
+        assert {vid: _spans(s) for vid, s in added.items()} == {
+            "0001": [(40, 100)],
+            "0002": [(130, 220), (220, 300)],
+        }
+        # Only the additions flying roll 50 fail it.
+        assert len(warnings) == 2
+        assert all(
+            m.startswith("WARNING: ")
+            and "HIGH-PRI ADD: roll 50.0 deg fails the solar power floor "
+            "(solar power 0.50)" in m
+            for m in warnings
+        )
+
+
+def test_a_warned_radiator_failure_is_logged_for_the_addition():
+    """The radiator on "warn" leaves the minutes usable; the addition whose
+    own minutes include the failure says so, the others say nothing."""
+    proc = _processor({}, min_power_frac=0.68)
+    proc.high_priority_adds_visibility = ScriptedRollTable(
+        T0,
+        radiator={
+            50.0: lambda m: np.where((m >= 140) & (m <= 150), 50.0, 120.0)
+        },
+    )
+    calendar = _two_rolls_calendar()
+    proc._add_high_priority_observations(calendar)
+    assert _spans(_added(calendar)["0002"]) == [(130, 220), (220, 300)]
+    warnings = [m for m in proc.printed if "radiator" in m]
+    assert len(warnings) == 1
+    assert warnings[0].startswith("WARNING: ")
+    assert (
+        "HIGH-PRI ADD: roll 50.0 deg fails the radiator Sun keepout (11 of "
+        "90 visible scheduled minutes, closest 50.0 deg)." in warnings[0]
+    )

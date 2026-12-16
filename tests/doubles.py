@@ -60,3 +60,83 @@ def answers_visibility(method):
         )
 
     return get_visibility
+
+
+class ScriptedRollTable:
+    """A model answering ``get_roll_table`` for one given roll at a time.
+
+    Scripted per roll (degrees) and per minute from ``t0``: ``solar[roll]``
+    is the solar power (default 1), ``radiator[roll](minutes)`` the
+    radiator-Sun angle in degrees (default 120) against ``radiator_min``,
+    and ``visible(minutes)`` the boresight verdict (default all clear).
+    The table has a power and a radiator criterion with the reactions
+    given; the power floor is left to the caller (``check_roll``).
+    """
+
+    def __init__(
+        self,
+        t0,
+        solar=None,
+        radiator=None,
+        visible=None,
+        radiator_min=60.0,
+        reactions=None,
+    ):
+        self.t0 = t0
+        self.solar = solar or {}
+        self.radiator = radiator or {}
+        self.boresight = visible
+        self.radiator_min = radiator_min
+        self.roll_reactions = {
+            "power": "drop",
+            "radiator": "warn",
+            **(reactions or {}),
+        }
+        self.asked = []
+
+    def get_roll_table(self, coord, times, *, rolls, prune=True, **kwargs):
+        # Third-party
+        from pandoravisibility.roll import RollCriterion, RollTable
+
+        roll = float(u.Quantity(rolls, u.deg).value)
+        self.asked.append(roll)
+        minutes = np.rint((times - self.t0).to_value(u.min)).astype(int)
+        n = minutes.size
+        clear = (
+            np.ones(n, dtype=bool)
+            if self.boresight is None
+            else np.asarray(self.boresight(minutes), dtype=bool)
+        )
+        angle = (
+            self.radiator[roll](minutes)
+            if roll in self.radiator
+            else np.full(n, 120.0)
+        )
+        angle = np.asarray(angle, dtype=float)[np.newaxis]
+        solar = np.full((1, n), float(self.solar.get(roll, 1.0)))
+        criteria = [
+            RollCriterion(
+                "power", True, 0.0, self.roll_reactions["power"], None
+            ),
+            RollCriterion(
+                "radiator", False, 0.0, self.roll_reactions["radiator"], None
+            ),
+        ]
+        return RollTable(
+            roll_degs=np.array([roll]),
+            sample_weights=np.ones(n, dtype=int),
+            boresight={"sun": clear, "earthlimb": np.ones(n, dtype=bool)},
+            criteria=criteria,
+            metric={"power": solar.mean(axis=1), "radiator": angle},
+            passed={
+                "power": np.ones(1, dtype=bool),
+                "radiator": angle >= self.radiator_min,
+            },
+            score={"power": np.ones(1), "radiator": np.ones((1, n))},
+            evaluated={
+                "power": np.ones(1, dtype=bool),
+                "radiator": np.ones(1, dtype=bool),
+            },
+            tracker_ok=[np.ones((1, n), dtype=bool)] * 2,
+            solar=solar,
+        )

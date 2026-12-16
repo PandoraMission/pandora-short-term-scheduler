@@ -3188,11 +3188,9 @@ class ScheduleVisualizer:
                 "earthlimb_night_min",
             )
         }
-        strict = getattr(
-            getattr(self.scheduler, "occultation_visibility", None),
-            "earthlimb_min",
-            None,
-        )
+        # The occultation model exists whenever its radiator settings
+        # differ; only its own Earth-limb angle is worth a line.
+        strict = getattr(self.scheduler, "occultation_earthlimb_min", None)
 
         fig, axes = plt.subplots(
             1, len(AXES), figsize=figsize, sharex=True, sharey=True
@@ -3367,13 +3365,14 @@ class ScheduleVisualizer:
 
         Each target gets two panels side by side: its NIRDA ROI with the
         neighbor star traces (``pandoravisibility.trace.plot_trace``, title
-        ``c`` = trace contamination) and one uncoadded VISDA frame
+        ``c`` = trace contamination and the keep-out score, 0 where a
+        neighbor is inside the keep-out) and one uncoadded VISDA frame
         (``pandoravisibility.visda.plot_visible_field`` with its defaults).
         Both are drawn at the target's mean roll over the calendar, the
         circular mean of its observations' rolls weighted by duration, with
         stars moved to the epoch of its first observation. When its visits
         fly different rolls, the NIRDA title gives their span about that
-        mean, since the contamination depends on roll. Stars come from the
+        mean, since both depend on roll. Stars come from the
         gaiaoffline database that the roll search's trace check reads.
 
         Parameters
@@ -3486,8 +3485,8 @@ class ScheduleVisualizer:
             fig.text(0.5, 0.5, "No observations", ha="center", va="center")
         fig.suptitle(
             f"{title}\nEach target at its duration-weighted mean roll; NIRDA "
-            "c is the trace contamination (tolerance "
-            f"{getattr(visibility, 'trace_contamination_tol', np.nan):g})",
+            "c is the trace contamination, keep-out the trace keep-out score "
+            "(0: a neighbor is inside it)",
             fontsize=14,
         )
         return fig

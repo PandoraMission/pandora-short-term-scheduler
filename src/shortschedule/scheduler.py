@@ -29,6 +29,7 @@ from collections import defaultdict
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 
+from .additions import ObservationRequest, set_pointing
 from .models import (  # BAD_NAME_SYMBOLS re-exported for existing imports
     BAD_NAME_SYMBOLS,  # noqa: F401
     ObservationSequence,
@@ -38,7 +39,15 @@ from .models import (  # BAD_NAME_SYMBOLS re-exported for existing imports
 )
 from .nirda import NirdaData
 from .overhead import OverheadTiming
-from .roll import get_best_roll_per_visit
+from .roll import (
+    CRITERION_NAMES,
+    check_roll,
+    describe_warnings,
+    gap_tolerable,
+    get_best_roll_per_visit,
+    held_roll,
+    request_roll,
+)
 from .transit import (
     load_ephemerides,
     planet_key,
@@ -52,7 +61,7 @@ try:
 except ImportError:  # pragma: no cover - zoneinfo is stdlib on 3.9+
     ZoneInfo = None
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 # Third-party
 import numpy as np
@@ -173,6 +182,8 @@ class ScheduleProcessor:
         st_earthlimb_min: float | None = None,
         st1_earthlimb_min: float | None = None,
         st2_earthlimb_min: float | None = None,
+        radiator_sun_min: float | None = 60.0,
+        occultation_radiator_sun_min: float | None = 90.0,
         roll_step: float = 1.0,
         min_power_frac: float = 0.7,
         max_movement_minutes: int = 45,
@@ -185,10 +196,14 @@ class ScheduleProcessor:
         st_gap_tolerance_start_buffer: int = 7.5,
         use_dynamic_earthlimb: bool | None = None,
         use_trace_sweep: bool | None = None,
-        trace_contamination_tol: float | None = None,
         nirda_roi_x: int | None = None,
         nirda_roi_y: int | None = None,
-        drop_observations_based_on_trace: bool = False,
+        power_reaction: str = "drop",
+        star_tracker_reaction: str = "drop",
+        trace_reaction: str = "warn",
+        radiator_reaction: str = "warn",
+        radiator_occultation_reaction: str = "warn",
+        roll_warn_tolerance: float | None = None,
         target_list_dir: str | None = None,
         transit_middle_frac: float = 0.75,
         transit_duration_constraint_min: float = 15.0,
@@ -318,6 +333,15 @@ class ScheduleProcessor:
         st_sun_min, st_moon_min, st_earthlimb_min, st1_earthlimb_min,
         st2_earthlimb_min : float, optional
             Additional constraints for star trackers.
+        radiator_sun_min : float, optional
+            Smallest angle (degrees) between the radiator (body +X) and the
+            Sun for the main target of a visit (default 60). ``None`` or 0
+            switches the check off. What a failure does is
+            ``radiator_reaction``.
+        occultation_radiator_sun_min : float, optional
+            The same for every target that flies the occultation model (see
+            ``occultation_earthlimb_min``; default 90), with
+            ``radiator_occultation_reaction``.
         roll_step : float, optional
             Roll-angle sweep resolution in degrees (default 1.0).
         min_power_frac : float, optional
@@ -399,29 +423,43 @@ class ScheduleProcessor:
             switching the wedge on. Passing ``False`` selects the
             flat or day/night limb instead.
         use_trace_sweep : bool, optional
-            If True, the roll search rejects rolls where neighbor stars'
-            NIRDA traces contaminate the target's spectrum by more than
-            ``trace_contamination_tol``, taking the best ranked roll that
-            passes. A target that some roll could see but no such roll
-            passes is handled by ``drop_observations_based_on_trace``.
+            If True, the roll search judges every roll on the NIRDA trace
+            keep-out (neighbor stars' traces too close to the target's; see
+            ``pandoravisibility.trace.keepout``), with ``trace_reaction``.
             Needs the gaiaoffline database. ``None`` (default) defers to
             ``pandoravisibility``, which currently switches it on.
-        trace_contamination_tol : float, optional
-            Largest acceptable trace contamination: the worst extraction
-            row's neighbor flux over the target's, within the roll
-            uncertainty. ``None`` (default) defers to ``pandoravisibility``
-            (currently 1e-3).
         nirda_roi_x, nirda_roi_y : int, optional
             NIRDA ROI size in pixels (across and along the dispersion) that
             clips which neighbor light the trace check counts. ``None``
             (default) defers to ``pandoravisibility`` (currently 80 x 256).
-        drop_observations_based_on_trace : bool, optional
-            What happens to a target in a visit that some roll could see
-            but where every such roll fails the trace check. True drops
-            its observations from that visit (and the visit if that empties
-            it), logged as a warning, before trimming and growth so
-            neighbors can use the time. False (default) keeps them at the
-            best ranked roll, trace failure and all, logged as an error.
+        power_reaction, star_tracker_reaction, trace_reaction,
+        radiator_reaction, radiator_occultation_reaction : str, optional
+            What failing each roll criterion does, in order of importance:
+            ``min_power_frac`` (default "drop"), the star tracker keep-outs
+            ("drop"), the NIRDA trace keep-out ("warn") and the radiator
+            keep-out ("warn", and "warn" for the occultation model).
+            "drop" is a hard limit: the failing minutes are not visible, so
+            no roll that fails is chosen while another sees the target; a
+            target that no roll sees for these alone leaves its visit (and
+            the visit if that empties it), and an observation they cut at
+            the roll it flies is truncated to the minutes left, or dropped
+            when that is under ``min_sequence_duration`` (each a warning),
+            before trimming and growth so neighbors can use the time.
+            "warn" lets the failing minutes count but lowers the roll's
+            quality by how far it misses; a held roll that still fails is
+            logged as a warning. "ignore" does not check the criterion at
+            all. Power and the star trackers are pass/fail; the trace and
+            the radiator are also scored on how far they clear their
+            keepouts (the trace weighted 1.2 to the radiator's 1), whatever
+            their reaction, and the roll with the most visible time, each
+            minute counted up to ``roll_warn_tolerance`` more for that
+            quality, is held.
+        roll_warn_tolerance : float, optional
+            Fraction of its visible time the best trace and radiator
+            quality is worth over the worst (``pandoravisibility``
+            ``roll_warn_tolerance``): the most time a roll gives up for
+            them. ``None`` (default) defers to ``pandoravisibility``
+            (currently 0.05).
         target_list_dir : str or Path, optional
             A PandoraTargetList checkout (or its ``target_definition_files``
             directory) whose transit ephemerides switch on the transit
@@ -499,20 +537,42 @@ class ScheduleProcessor:
             earthlimb_night_min=self._to_deg(earthlimb_night_min),
             use_dynamic_earthlimb=use_dynamic_earthlimb,
             use_trace_sweep=use_trace_sweep,
-            trace_contamination_tol=trace_contamination_tol,
             nirda_roi_x=nirda_roi_x,
             nirda_roi_y=nirda_roi_y,
+            radiator_sun_min=self._to_deg(radiator_sun_min),
+            roll_reactions={
+                "power": power_reaction,
+                "star_tracker": star_tracker_reaction,
+                "trace": trace_reaction,
+                "radiator": radiator_reaction,
+            },
+            roll_warn_tolerance=roll_warn_tolerance,
         )
         # Strip None entries so Visibility uses its own class-level defaults
         # for any constraint the caller left unset.
         _kw = {k: v for k, v in _kw.items() if v is not None}
         self.visibility = Visibility(tle_line1, tle_line2, **_kw)
+        # Kept so add_observations can build a request's own model.
+        self._visibility_kw = _kw
 
         # Targets other than their visit's main target may be held further
-        # off the Earth limb so the spacecraft can dissipate more heat.
-        # Every other keepout, the star trackers included, is unchanged
-        def _flat_earthlimb_model(angle):
-            flat_kw = dict(_kw)
+        # off the Earth limb, and keep the radiator further from the Sun,
+        # so the spacecraft can dissipate more heat. Every other keepout,
+        # the star trackers included, is unchanged
+        occultation_kw = {
+            **_kw,
+            "radiator_sun_min": self._to_deg(occultation_radiator_sun_min),
+            "roll_reactions": {
+                **_kw["roll_reactions"],
+                "radiator": radiator_occultation_reaction,
+            },
+        }
+        occultation_kw = {
+            k: v for k, v in occultation_kw.items() if v is not None
+        }
+
+        def _flat_earthlimb_model(angle, base=_kw):
+            flat_kw = dict(base)
             # Explicit None, not a pop: dropping the key lets Visibility
             # fall back to its own day/night defaults, which since v1.3.0
             # are real angles rather than None. Those would then override
@@ -524,11 +584,18 @@ class ScheduleProcessor:
             return Visibility(tle_line1, tle_line2, **flat_kw)
 
         self.occultation_earthlimb_min = occultation_earthlimb_min
-        self.occultation_visibility = (
-            None
-            if occultation_earthlimb_min is None
-            else _flat_earthlimb_model(occultation_earthlimb_min)
-        )
+        self.radiator_sun_min = radiator_sun_min
+        self.occultation_radiator_sun_min = occultation_radiator_sun_min
+        if occultation_earthlimb_min is not None:
+            self.occultation_visibility = _flat_earthlimb_model(
+                occultation_earthlimb_min, base=occultation_kw
+            )
+        elif occultation_kw != _kw:
+            self.occultation_visibility = Visibility(
+                tle_line1, tle_line2, **occultation_kw
+            )
+        else:
+            self.occultation_visibility = None
 
         # High-priority additions in free time, with their own flat limb.
         self.add_high_pri_observations = add_high_pri_observations
@@ -588,9 +655,11 @@ class ScheduleProcessor:
         # Roll sweep configuration
         self.roll_step = roll_step
         self.min_power_frac = min_power_frac
-        self.drop_observations_based_on_trace = (
-            drop_observations_based_on_trace
-        )
+        self.power_reaction = power_reaction
+        self.star_tracker_reaction = star_tracker_reaction
+        self.trace_reaction = trace_reaction
+        self.radiator_reaction = radiator_reaction
+        self.radiator_occultation_reaction = radiator_occultation_reaction
 
         # Priority-2 transit constraint; planet key to ephemeris, empty
         # (constraint off) without a PandoraTargetList.
@@ -685,6 +754,198 @@ class ScheduleProcessor:
         # the same routine that resets it per run, so the two cannot drift.
         self._initialize_gap_report()
 
+    # Header attribute written by ``_settings_for_header`` -> (constructor
+    # keyword, conversion from the header text). ``from_calendar`` reads them
+    # back.
+    _HEADER_SETTINGS: ClassVar[dict[str, tuple[str, Any]]] = {
+        "Sun_Min_Deg": ("sun_min", float),
+        "Moon_Min_Deg": ("moon_min", float),
+        "Earthlimb_Min_Deg": ("earthlimb_min", float),
+        "Earthlimb_Day_Min_Deg": ("earthlimb_day_min", float),
+        "Earthlimb_Night_Min_Deg": ("earthlimb_night_min", float),
+        "ST_Sun_Min_Deg": ("st_sun_min", float),
+        "ST_Moon_Min_Deg": ("st_moon_min", float),
+        "ST_Earthlimb_Min_Deg": ("st_earthlimb_min", float),
+        "ST1_Earthlimb_Min_Deg": ("st1_earthlimb_min", float),
+        "ST2_Earthlimb_Min_Deg": ("st2_earthlimb_min", float),
+        "Mars_Min_Deg": ("mars_min", float),
+        "Jupiter_Min_Deg": ("jupiter_min", float),
+        "Use_Dynamic_Earthlimb": ("use_dynamic_earthlimb", "bool"),
+        "Occultation_Earthlimb_Min_Deg": ("occultation_earthlimb_min", float),
+        "Occultation_Overrides": ("occultation_overrides", "list"),
+        "Earthlimb_Gap_Tolerance_Min": ("earthlimb_gap_tolerance", "number"),
+        "Earthlimb_Gap_Tolerance_Start_Buffer_Min": (
+            "earthlimb_gap_tolerance_start_buffer",
+            "number",
+        ),
+        "ST_Gap_Tolerance_Min": ("st_gap_tolerance", "number"),
+        "ST_Gap_Tolerance_Start_Buffer_Min": (
+            "st_gap_tolerance_start_buffer",
+            "number",
+        ),
+        "Max_Movement_Min": ("max_movement_minutes", "number"),
+        "Grow_By_Priority": ("grow_by_priority", "bool"),
+        "Drop_Priority0": ("drop_priority0", "bool"),
+        "Refine_Edges_To_Second": ("refine_edges_to_second", "bool"),
+        "Roll_Step_Deg": ("roll_step", float),
+        "Min_Power_Frac": ("min_power_frac", float),
+        "Use_Trace_Sweep": ("use_trace_sweep", "bool"),
+        "Radiator_Sun_Min_Deg": ("radiator_sun_min", float),
+        "Occultation_Radiator_Sun_Min_Deg": (
+            "occultation_radiator_sun_min",
+            float,
+        ),
+        "Power_Reaction": ("power_reaction", str),
+        "Star_Tracker_Reaction": ("star_tracker_reaction", str),
+        "Trace_Reaction": ("trace_reaction", str),
+        "Radiator_Reaction": ("radiator_reaction", str),
+        "Radiator_Occultation_Reaction": (
+            "radiator_occultation_reaction",
+            str,
+        ),
+        "Roll_Warn_Tolerance": ("roll_warn_tolerance", float),
+        "Transit_Middle_Frac": ("transit_middle_frac", float),
+        "Transit_Duration_Constraint_Min": (
+            "transit_duration_constraint_min",
+            float,
+        ),
+        "Add_High_Pri_Observations": ("add_high_pri_observations", "bool"),
+        "High_Priority_Adds_Earthlimb_Min_Deg": (
+            "high_priority_adds_earthlimb_min",
+            float,
+        ),
+        "High_Priority_Adds_Min_Duration_Min": (
+            "high_priority_adds_min_duration",
+            float,
+        ),
+        "High_Priority_Adds_Max_Duration_Min": (
+            "high_priority_adds_max_duration",
+            float,
+        ),
+        "High_Priority_Adds_Min_Observations": (
+            "high_priority_adds_min_observations",
+            int,
+        ),
+        "High_Priority_Adds_Transit_Buffer_Min": (
+            "high_priority_adds_transit_buffer_min",
+            float,
+        ),
+        "High_Priority_Adds_Exclude": ("high_priority_adds_exclude", "list"),
+    }
+
+    @classmethod
+    def from_calendar(
+        cls, calendar: ScienceCalendar, **overrides: Any
+    ) -> "ScheduleProcessor":
+        """A processor configured as the run that wrote ``calendar``.
+
+        A short-term calendar's header records the TLE, the keepouts and
+        tolerances it was built under (see ``_settings_for_header``) and its
+        window (``Valid_From`` .. ``Expires``). This builds a processor from
+        them, so later passes over that calendar (``add_observations``)
+        judge visibility exactly as the original run did.
+
+        The header does not record everything: the payload overrides, the
+        overhead and VITL settings and ``target_list_dir`` take their
+        defaults unless given in ``overrides``. ``Transit_Constraint`` True
+        in the header without a ``target_list_dir`` here leaves the transit
+        constraint off, with a warning. Headers written before v1.7.1 lack
+        the Mars, Jupiter and per-tracker Earth-limb keepouts; those take
+        the ``pandoravisibility`` defaults unless given in ``overrides``,
+        with a warning. Headers written before v1.8.0 had no radiator
+        keepout, so it is off, and ``Drop_Observations_Based_On_Trace``
+        becomes ``trace_reaction`` "drop" (True) or "warn" (False).
+
+        Parameters
+        ----------
+        calendar : ScienceCalendar
+            A calendar parsed from a short-term scheduler output.
+        **overrides
+            Constructor keywords that replace the header's value (or add one
+            the header does not carry), e.g. ``target_list_dir``.
+
+        Returns
+        -------
+        ScheduleProcessor
+            With ``window_start`` and ``window_end`` set to the calendar's.
+
+        Raises
+        ------
+        ValueError
+            If the calendar header has no TLE, i.e. it was not written by the
+            short-term scheduler.
+        """
+        metadata = calendar.metadata or {}
+        if not metadata.get("tle_line1") or not metadata.get("tle_line2"):
+            raise ValueError(
+                "The calendar header has no TLE_Line1/TLE_Line2: it is not a "
+                "short-term scheduler calendar."
+            )
+        settings = metadata.get("scheduler_settings") or {}
+
+        def convert(text: str, kind: Any) -> Any:
+            text = str(text).strip()
+            if kind == "bool":
+                return text.lower() == "true"
+            if kind == "list":
+                return [name for name in text.split(",") if name]
+            if kind == "number":
+                value = float(text)
+                return int(value) if value.is_integer() else value
+            return kind(text)
+
+        kwargs: dict[str, Any] = {}
+        for name, text in settings.items():
+            if name in cls._HEADER_SETTINGS:
+                keyword, kind = cls._HEADER_SETTINGS[name]
+                kwargs[keyword] = convert(text, kind)
+        if "Trace_NIRDA_ROI" in settings:
+            roi_x, roi_y = str(settings["Trace_NIRDA_ROI"]).lower().split("x")
+            kwargs["nirda_roi_x"], kwargs["nirda_roi_y"] = int(roi_x), int(
+                roi_y
+            )
+        # Before v1.8.0: a trace drop switch, and no radiator keepout.
+        if "Drop_Observations_Based_On_Trace" in settings:
+            dropped = convert(
+                settings["Drop_Observations_Based_On_Trace"], "bool"
+            )
+            kwargs["trace_reaction"] = "drop" if dropped else "warn"
+        if "Radiator_Sun_Min_Deg" not in settings:
+            kwargs["radiator_sun_min"] = 0.0
+            kwargs["occultation_radiator_sun_min"] = 0.0
+        kwargs.update(overrides)
+        # Mars_Min_Deg is always written since v1.7.1; without it the header
+        # is older and never recorded these keepouts.
+        unrecorded = {
+            "mars_min",
+            "jupiter_min",
+            "st1_earthlimb_min",
+            "st2_earthlimb_min",
+        }
+        if "Mars_Min_Deg" not in settings and not unrecorded & set(overrides):
+            warnings.warn(
+                "The calendar header predates v1.7.1 and does not record "
+                "mars_min, jupiter_min, st1_earthlimb_min or "
+                "st2_earthlimb_min; the pandoravisibility defaults are used. "
+                "Pass them to from_calendar if the run that built it set "
+                "them.",
+                stacklevel=2,
+            )
+
+        processor = cls(metadata["tle_line1"], metadata["tle_line2"], **kwargs)
+        if (
+            str(settings.get("Transit_Constraint", "")).lower() == "true"
+            and not processor.transit_ephemerides
+        ):
+            warnings.warn(
+                "The calendar was built with the transit constraint, which "
+                "needs target_list_dir; it is off here.",
+                stacklevel=2,
+            )
+        processor.window_start = Time(metadata["valid_from"], scale="utc")
+        processor.window_end = Time(metadata["expires"], scale="utc")
+        return processor
+
     def process_calendar(
         self,
         calendar: ScienceCalendar,
@@ -771,6 +1032,10 @@ class ScheduleProcessor:
             for seq in visit.sequences:
                 seq.is_main = seq.target in main_targets.get(visit.id, ())
 
+        # Every pass finds observations by (visit ID, observation ID), so a
+        # repeated ID would have one observation overwrite another.
+        self._make_ids_unique(windowed_calendar)
+
         # Normalize target names up front, so every pass and log line sees
         # the name the delivered calendar will carry.
         if getattr(self, "fix_bad_data", False):
@@ -828,50 +1093,83 @@ class ScheduleProcessor:
         # Generate comprehensive report
         self._finalize_gap_report()
 
+        return self._validate_and_stamp(
+            processed_calendar, self._settings_for_header()
+        )
+
+    def _validate_and_stamp(
+        self,
+        calendar: ScienceCalendar,
+        settings: dict[str, str],
+        already_invalid: bool = False,
+    ) -> ScienceCalendar:
+        """Run the validators and write the delivery metadata.
+
+        The last step of a run (``process_calendar``,
+        ``add_observations``): every validator is run for its report and a
+        compact summary printed, then the header metadata is replaced:
+        window, TLE, creation time, a new delivery id, totals, status and
+        ``settings``.
+
+        Parameters
+        ----------
+        calendar : ScienceCalendar
+            The finished calendar; its ``metadata`` is replaced.
+        settings : dict
+            Header attributes recording the scheduler settings.
+        already_invalid : bool, optional
+            Mark the calendar INVALID even without an error in this run
+            (one it was built from was INVALID).
+
+        Returns
+        -------
+        ScienceCalendar
+            The same calendar.
+        """
         # The validators are run for the report, not for the verdict. Under
         # the gap tolerances a healthy calendar legitimately contains
         # keepout violations, and merging can absorb one deliberately.
         validation_counts: dict[str, int] = {}
 
         target_issues = self.validate_target_names(
-            processed_calendar, report_issues=False
+            calendar, report_issues=False
         )
         if target_issues:
             validation_counts["target_name"] = len(target_issues)
 
-        vis_issues = self.validate_visibility(
-            processed_calendar, report_issues=False
-        )
+        vis_issues = self.validate_visibility(calendar, report_issues=False)
         if vis_issues:
             validation_counts["visibility"] = len(vis_issues)
 
         payload_issues = self.validate_payload_exposures(
-            processed_calendar, report_issues=False
+            calendar, report_issues=False
         )
         if payload_issues:
             validation_counts["payload_exposure"] = len(payload_issues)
 
         overlap_issues = self.validate_no_overlaps_astropy(
-            processed_calendar, report_issues=False
+            calendar, report_issues=False
         )
         if overlap_issues:
             validation_counts["overlap"] = len(overlap_issues)
 
         timing_result = self.validate_sequence_timing(
-            processed_calendar, report_issues=False
+            calendar, report_issues=False
         )
         timing_total = timing_result["timing_summary"]["total_issues"]
         if timing_total > 0:
             validation_counts["sequence_timing"] = timing_total
 
         roll_issues = self.validate_roll_consistency(
-            processed_calendar, report_issues=False
+            calendar, report_issues=False
         )
         if roll_issues:
             validation_counts["roll_consistency"] = len(roll_issues)
 
         error_count = self.run_error_count
-        calendar_status = "INVALID" if error_count else "VALID"
+        calendar_status = (
+            "INVALID" if error_count or already_invalid else "VALID"
+        )
 
         # Print compact validation summary
         if validation_counts:
@@ -892,7 +1190,7 @@ class ScheduleProcessor:
                 f"(0 issues, {error_count} error(s)) ---\n"
             )
 
-        new_metadata = copy.deepcopy(processed_calendar.metadata)
+        new_metadata = copy.deepcopy(calendar.metadata)
         new_metadata.update(
             {
                 "valid_from": self.window_start.isot,
@@ -901,19 +1199,19 @@ class ScheduleProcessor:
                 "tle_line2": self.tle_line2,
                 "created": Time.now().isot,
                 "delivery_id": str(uuid.uuid4()),
-                "total_visits": len(processed_calendar.visits),
+                "total_visits": len(calendar.visits),
                 "total_sequences": sum(
-                    len(visit.sequences) for visit in processed_calendar.visits
+                    len(visit.sequences) for visit in calendar.visits
                 ),
                 "calendar_status": calendar_status,
-                "scheduler_settings": self._settings_for_header(),
+                "scheduler_settings": settings,
             }
         )
 
         # Attach updated metadata to the processed calendar
-        processed_calendar.metadata = new_metadata
+        calendar.metadata = new_metadata
 
-        return processed_calendar
+        return calendar
 
     def _mark_main_targets(
         self, calendar: ScienceCalendar
@@ -1017,6 +1315,38 @@ class ScheduleProcessor:
     def _is_gaia(target: str) -> bool:
         """Whether ``target`` is a Gaia source name, ``G`` then digits."""
         return re.fullmatch(r"G\d{6,}", str(target).strip()) is not None
+
+    def _share_precompute_window(self, start: Time, stop: Time) -> None:
+        """Have every visibility model precompute the run's window once.
+
+        The orbit and ephemerides are computed on a one-minute grid from
+        ``start`` (to the whole minute) to ``stop``, widened by
+        ``max_movement_minutes`` and an hour, and shared between the
+        models; every later query on that grid reads its slice instead of
+        computing them again (``Visibility.precompute_window``). Queries
+        off the grid, such as the edges refined to the second, are
+        computed as before. Models without ``precompute_window`` are
+        skipped.
+        """
+        margin = (float(self.max_movement_minutes) + 60.0) * u.min
+        first = Time(start).utc - margin
+        first = Time(first.strftime("%Y-%m-%dT%H:%M:00"), scale="utc")
+        last = Time(stop).utc + margin
+        shared = None
+        done: list[Any] = []
+        for model in (
+            self.visibility,
+            getattr(self, "occultation_visibility", None),
+            getattr(self, "high_priority_adds_visibility", None),
+            *(getattr(self, "_request_visibility", None) or {}).values(),
+        ):
+            if not hasattr(model, "precompute_window") or any(
+                model is seen for seen in done
+            ):
+                continue
+            model.precompute_window(first, last, like=shared)
+            shared = shared or model
+            done.append(model)
 
     def _extract_time_window(
         self,
@@ -1146,6 +1476,12 @@ class ScheduleProcessor:
                 summary.get("priority_0_dropped", 0) + dropped
             )
 
+        starts = [s.start_time for v in windowed_visits for s in v.sequences]
+        stops = [s.stop_time for v in windowed_visits for s in v.sequences]
+        if starts:
+            # Where the observations are, not the whole window: a short
+            # calendar in a long window needs only its own minutes.
+            self._share_precompute_window(min(starts), max(stops))
         return ScienceCalendar(
             metadata=calendar.metadata, visits=windowed_visits
         )
@@ -1153,6 +1489,100 @@ class ScheduleProcessor:
     # ------------------------------------------------------------------
     # High-priority additions in free time
     # ------------------------------------------------------------------
+    def _idle_layout(self, calendar: ScienceCalendar) -> dict[str, Any]:
+        """Which minutes of the window are taken, and by what.
+
+        The window is cut into whole minutes from ``window_start``; minute
+        ``i`` is ``[times[i], times[i + 1])``. An observation takes every
+        minute it touches, sub-minute edges included.
+
+        Parameters
+        ----------
+        calendar : ScienceCalendar
+            The calendar whose observations take minutes.
+
+        Returns
+        -------
+        dict
+            ``times`` (every minute edge), ``n_minutes``, ``originals``
+            (``(visit, sequence)`` in start order), ``spans`` (each one's
+            first and past-last minute), ``occupied`` (per minute),
+            ``before`` and ``after`` (per minute, the index into
+            ``originals`` of the observation before it and the one after it,
+            -1 for none) and ``visit_before`` / ``visit_after`` (the same as
+            positions in ``calendar.visits``).
+        """
+        window_start = self.window_start
+        n_minutes = int(
+            np.floor((self.window_end - window_start).to_value(u.min) + 1e-6)
+        )
+        # Every minute edge, so minute i is [times[i], times[i + 1]).
+        times = window_start + np.arange(n_minutes + 1) * u.min
+
+        originals = sorted(
+            (
+                (visit, seq)
+                for visit in calendar.visits
+                for seq in visit.sequences
+            ),
+            key=lambda pair: pair[1].start_time,
+        )
+        spans = np.array(
+            [
+                (
+                    int(
+                        np.floor(
+                            (seq.start_time - window_start).to_value(u.min)
+                            + 1e-6
+                        )
+                    ),
+                    int(
+                        np.ceil(
+                            (seq.stop_time - window_start).to_value(u.min)
+                            - 1e-6
+                        )
+                    ),
+                )
+                for _, seq in originals
+            ],
+            dtype=int,
+        ).reshape(-1, 2)
+        occupied = np.zeros(n_minutes, dtype=bool)
+        for first, last in spans:
+            occupied[max(first, 0) : max(min(last, n_minutes), 0)] = True
+
+        minute_index = np.arange(n_minutes)
+        before = (
+            np.searchsorted(
+                np.maximum.accumulate(spans[:, 1]) if len(spans) else [],
+                minute_index,
+                side="right",
+            )
+            - 1
+        )
+        after = np.searchsorted(spans[:, 0], minute_index + 1, side="left")
+        after[after >= len(originals)] = -1
+        position = {id(visit): k for k, visit in enumerate(calendar.visits)}
+        visit_before = np.array(
+            [-1 if k < 0 else position[id(originals[k][0])] for k in before],
+            dtype=int,
+        )
+        visit_after = np.array(
+            [-1 if k < 0 else position[id(originals[k][0])] for k in after],
+            dtype=int,
+        )
+        return {
+            "times": times,
+            "n_minutes": n_minutes,
+            "originals": originals,
+            "spans": spans,
+            "occupied": occupied,
+            "before": before,
+            "after": after,
+            "visit_before": visit_before,
+            "visit_after": visit_after,
+        }
+
     def _add_high_priority_observations(
         self, calendar: ScienceCalendar
     ) -> ScienceCalendar:
@@ -1171,7 +1601,10 @@ class ScheduleProcessor:
         A slot is a run of whole idle minutes in the window where the
         target is visible at both ends of every minute, at the roll it
         would fly in the visit before and the visit after (whichever it
-        joins), at least
+        joins), with every roll criterion applied per its reaction
+        (``roll.check_roll``: a "drop" criterion, the power floor
+        included, makes a failing minute dark; a "warn" one the addition's
+        roll fails over its minutes is logged as a warning), at least
         ``high_priority_adds_min_duration`` and at most
         ``high_priority_adds_max_duration`` long. Requiring every minute
         means the start buffers hold without a separate check. Slots are
@@ -1207,79 +1640,16 @@ class ScheduleProcessor:
             The same calendar.
         """
         window_start = self.window_start
-        n_minutes = int(
-            np.floor((self.window_end - window_start).to_value(u.min) + 1e-6)
-        )
-        # Every minute edge, so minute i is [times[i], times[i + 1]).
-        times = window_start + np.arange(n_minutes + 1) * u.min
         min_length = int(np.ceil(self.high_priority_adds_min_duration - 1e-9))
         max_length = int(np.floor(self.high_priority_adds_max_duration + 1e-9))
-
-        # The observations already scheduled, in time order, with the
-        # minutes each touches (sub-minute edges included).
-        originals = sorted(
-            (
-                (visit, seq)
-                for visit in calendar.visits
-                for seq in visit.sequences
-            ),
-            key=lambda pair: pair[1].start_time,
-        )
-        spans = np.array(
-            [
-                (
-                    int(
-                        np.floor(
-                            (seq.start_time - window_start).to_value(u.min)
-                            + 1e-6
-                        )
-                    ),
-                    int(
-                        np.ceil(
-                            (seq.stop_time - window_start).to_value(u.min)
-                            - 1e-6
-                        )
-                    ),
-                )
-                for _, seq in originals
-            ],
-            dtype=int,
-        ).reshape(-1, 2)
-        occupied = np.zeros(n_minutes, dtype=bool)
-        for first, last in spans:
-            occupied[max(first, 0) : max(min(last, n_minutes), 0)] = True
-
-        # For every minute, the observation before it and the one after it
-        # (indices into ``originals``, -1 for none). An addition joins one
-        # of those two visits, so it must be visible at the roll its target
-        # flies in either.
+        layout = self._idle_layout(calendar)
+        times, n_minutes = layout["times"], layout["n_minutes"]
+        originals, spans = layout["originals"], layout["spans"]
+        occupied = layout["occupied"]
+        before, after = layout["before"], layout["after"]
+        visit_before = layout["visit_before"]
+        visit_after = layout["visit_after"]
         minute_index = np.arange(n_minutes)
-        before = (
-            np.searchsorted(
-                np.maximum.accumulate(spans[:, 1]) if len(spans) else [],
-                minute_index,
-                side="right",
-            )
-            - 1
-        )
-        after = np.searchsorted(spans[:, 0], minute_index + 1, side="left")
-        after[after >= len(originals)] = -1
-        position = {id(visit): k for k, visit in enumerate(calendar.visits)}
-        visit_before = np.array(
-            [-1 if k < 0 else position[id(originals[k][0])] for k in before],
-            dtype=int,
-        )
-        visit_after = np.array(
-            [-1 if k < 0 else position[id(originals[k][0])] for k in after],
-            dtype=int,
-        )
-
-        def _roll_in(target, visit, template):
-            # One roll per target per visit: the one it already flies there.
-            for seq in visit.sequences:
-                if seq.target == target:
-                    return seq.roll
-            return template.roll
 
         # Each candidate's source visit: the one with the most minutes of
         # it among those where it is priority 1/2, the earlier on a tie.
@@ -1340,16 +1710,13 @@ class ScheduleProcessor:
                 need = (visit_before == k) | (visit_after == k)
                 if not need.any():
                     continue
-                roll = _roll_in(target, visit, template)
+                roll = held_roll(visit, target, default=template.roll)
                 if roll not in at_roll:
-                    visible = np.asarray(
-                        model.get_visibility(
-                            coord,
-                            times,
-                            roll=None if roll is None else roll * u.deg,
-                        )["visible"],
-                        dtype=bool,
-                    )
+                    # Every roll criterion per its reaction, the power floor
+                    # included, which a fixed-roll get_visibility skips.
+                    visible = check_roll(
+                        model, coord, times, roll, self.min_power_frac
+                    )["visible"]
                     at_roll[roll] = visible[:-1] & visible[1:]
                 usable[target] &= ~need | at_roll[roll]
 
@@ -1465,7 +1832,7 @@ class ScheduleProcessor:
                 seq.start_time = times[start]
                 seq.stop_time = times[stop]
                 seq.priority = 1 if has_transit else 0
-                seq.roll = _roll_in(target, host, template)
+                seq.roll = held_roll(host, target, default=template.roll)
                 seq.is_main = any(
                     s.is_main for s in host.sequences if s.target == target
                 )
@@ -1484,6 +1851,7 @@ class ScheduleProcessor:
                     )
                     + f", payload from visit {source_visit}."
                 )
+                self._warn_added_roll(host.id, seq, "HIGH-PRI ADD")
             host.sequences.sort(key=lambda seq: seq.start_time)
 
         # The same 1 s edge pass as everything else, on the additions only.
@@ -1515,10 +1883,1115 @@ class ScheduleProcessor:
         )
         return calendar
 
+    def start_run_log(
+        self,
+        calendar: ScienceCalendar,
+        log_path: Any | None = None,
+        verbose: bool = False,
+    ) -> logging.Logger:
+        """Start the run log ahead of :meth:`add_observations`.
+
+        So a caller's own messages (``processor.logger``) land in the same
+        ``.log`` / ``.errors.log`` files as the run's, ahead of them. The
+        files are named after ``log_path``, else the calendar's
+        ``source_path``; see :meth:`process_calendar`.
+
+        Returns
+        -------
+        logging.Logger
+            ``self.logger``.
+        """
+        self._setup_run_logging(calendar, verbose, log_path)
+        # The next add_observations continues this log and its error count,
+        # so errors the caller logs while preparing it count for that run.
+        self._run_log_pending = True
+        return self.logger
+
+    def add_observations(
+        self,
+        calendar: ScienceCalendar,
+        requests: list[ObservationRequest],
+        replace_priority0: bool = False,
+        log_path: Any | None = None,
+        verbose: bool = False,
+    ) -> ScienceCalendar:
+        """Add observations to the idle time of a finished calendar.
+
+        For targets of opportunity and the like: ``calendar`` is a
+        short-term calendar this scheduler already delivered, typically with
+        the processor built by :meth:`from_calendar`, so visibility is judged
+        as it was then. Nothing already scheduled moves, except priority-0
+        observations under ``replace_priority0``.
+
+        Every requested target flies the standard keepouts: its name joins
+        ``occultation_overrides``, along with the processor's own and the
+        calendar's ``Occultation_Overrides`` (not an earlier call's
+        requests). They stay set after the call, so diagnostics and plots
+        of the result judge it as flown, and are restored if the call
+        raises. A request with its own ``radiator_sun_min`` or
+        ``roll_reactions`` is judged, everywhere its target is, by a copy
+        of the nominal model with those replaced; those models are kept
+        and restored the same way. The header records the processor's
+        settings only. Requests are served in order, so an
+        earlier one takes contested time. For each request, each of its
+        windows in turn:
+
+        - The roll: one roll for the window, from the roll search
+          (``optimize_roll`` with ``roll_step`` and ``min_power_frac``) over
+          the window's usable minutes, at the target's position at the
+          window's midpoint.
+        - The slots: each run of usable minutes is judged at its roll with
+          every roll criterion per its reaction (``roll.check_roll``: a
+          "drop" criterion, the power floor included, makes a failing
+          minute dark), split at the gaps the gap
+          tolerances do not cover (``_is_gap_tolerable``, as the scheduler
+          trims), dark ends are removed, and it is cut into equal parts no
+          longer than ``max_duration_min``, each starting at the first
+          minute that clears the start buffers
+          (``_start_buffer_requirements``). Parts shorter than
+          ``min_duration_min`` (or ``min_sequence_duration``) are dropped.
+        - The selection: at most ``max_observations_per_window``, the longest
+          first (then the one taking the fewest priority-0 minutes, then the
+          earliest). With fewer than ``min_observations_per_window`` the
+          window gets none, with a warning.
+        - The priority: the request's, except one higher (at most 2) for
+          the observations overlapping one of its ``priority_spans`` and
+          the last one before and first one after that span.
+        - Each observation joins an existing visit, so the calendar stays in
+          time order: the visit of a priority-0 observation it replaces,
+          otherwise the visit it falls in, otherwise the visit before or
+          after it, whichever is closer (the one before on a tie). Where that
+          visit already flies the target at another roll, the observation
+          takes that roll if the target stays visible at it throughout, and
+          is dropped with a warning if not. It is ``VisitMain`` only when its
+          visit had no main target before this call (the first requested
+          target to join it). A roll criterion set to "warn" that its roll
+          fails over its minutes is logged as a warning.
+
+        Minutes are usable when idle, and with ``replace_priority0`` also
+        when only a priority-0 observation (not one added here) has them.
+        That observation is cut around the new one: a remaining part under
+        ``min_sequence_duration`` (8 min), or one after the new observation
+        that never opens cleanly, is dropped, and a priority 0 left with a
+        part on each side is split in two. Each change is a warning naming
+        the target and the time.
+
+        Then, with ``refine_edges_to_second``, the added observations get the
+        1 s edge pass; every observation added or cut gets its payload
+        counts (``SC_Integrations``, ``NumTotalFramesRequested``, the VITL
+        reset); the ids are renumbered; and the validators and header are
+        written as at the end of :meth:`process_calendar`. The header keeps
+        the calendar's scheduler settings, with the new
+        ``Occultation_Overrides`` and the radiator keepouts and roll
+        reactions this processor applied (in place of a pre-v1.8.0
+        header's ``Trace_Contamination_Tol`` and
+        ``Drop_Observations_Based_On_Trace``).
+
+        Parameters
+        ----------
+        calendar : ScienceCalendar
+            Short-term calendar to add to; not modified.
+        requests : list of ObservationRequest
+            What to add, in priority order.
+        replace_priority0 : bool, optional
+            Let the additions take minutes from priority-0 observations
+            (default False: idle time only). A request whose own
+            ``replace_priority0`` is set uses that instead.
+        log_path : str or Path, optional
+            Base path for the ``.log`` and ``.errors.log`` files. Without
+            it, a log already started with :meth:`start_run_log` is
+            continued, or else one is started at the calendar's
+            ``source_path``.
+        verbose : bool, optional
+            Echo INFO messages to the console.
+
+        Returns
+        -------
+        ScienceCalendar
+            A new calendar. ``self.added_observations`` lists, per window
+            served, a dict with ``target``, ``window``, ``observations``,
+            ``minutes`` and ``visits`` (a skipped window has 0
+            observations).
+        """
+        if log_path is not None or getattr(self, "logger", None) is None:
+            self._setup_run_logging(calendar, verbose, log_path)
+        elif (
+            not getattr(self, "_run_log_pending", False)
+            and getattr(self, "_error_counter", None) is not None
+        ):
+            # Continuing an earlier run's logger: its errors are not ours.
+            self._error_counter.count = 0
+        self._run_log_pending = False
+        self._initialize_gap_report()
+        self._analyze_original_calendar(calendar)
+        was_invalid = (
+            str((calendar.metadata or {}).get("calendar_status", "")).upper()
+            == "INVALID"
+        )
+        result = deepcopy(calendar)
+        self._make_ids_unique(result)
+        request_models = self._request_models(requests)
+
+        # Requested targets keep the standard keepouts though never main.
+        # Built afresh each call from the processor's own overrides, the
+        # calendar's and the requests, so an earlier call's targets do not
+        # carry over. They stay set afterwards, so diagnostics and plots of
+        # the result judge it as flown; a call that raises restores them.
+        settings = (calendar.metadata or {}).get("scheduler_settings") or {}
+        added_before = getattr(self, "_request_override_names", frozenset())
+        own = [
+            name
+            for name in self.occultation_overrides or []
+            if self._clean_name(name) not in added_before
+        ]
+        overrides: list[str] = []
+        cleaned: set[str] = set()
+
+        def _collect(names: Any) -> None:
+            for name in (str(name).strip() for name in names):
+                if name and self._clean_name(name) not in cleaned:
+                    cleaned.add(self._clean_name(name))
+                    overrides.append(name)
+
+        _collect(own)
+        configured = frozenset(cleaned)
+        _collect(str(settings.get("Occultation_Overrides", "")).split(","))
+        _collect(request.target for request in requests)
+        previous = (
+            self.occultation_overrides,
+            getattr(self, "_occultation_override_names", frozenset()),
+            added_before,
+            getattr(self, "_request_visibility", None),
+        )
+        self.occultation_overrides = overrides
+        self._occultation_override_names = frozenset(cleaned)
+        # What this call added (the calendar's and the requests'), so the
+        # next call, perhaps on another calendar, can take it out again.
+        self._request_override_names = frozenset(cleaned) - configured
+        # Requests with their own keepouts, kept like the overrides.
+        self._request_visibility = request_models
+        try:
+            starts = [s.start_time for v in result.visits for s in v.sequences]
+            stops = [s.stop_time for v in result.visits for s in v.sequences]
+            if starts:
+                self._share_precompute_window(min(starts), max(stops))
+            return self._place_requests(
+                calendar,
+                result,
+                requests,
+                replace_priority0,
+                overrides,
+                was_invalid,
+                verbose,
+            )
+        except BaseException:
+            (
+                self.occultation_overrides,
+                self._occultation_override_names,
+                self._request_override_names,
+                self._request_visibility,
+            ) = previous
+            raise
+
+    #: Roll criteria a request's ``roll_reactions`` may set.
+    _REQUEST_CRITERIA: ClassVar[tuple[str, ...]] = (
+        "power",
+        "star_tracker",
+        "trace",
+        "radiator",
+    )
+
+    def _request_models(
+        self, requests: list[ObservationRequest]
+    ) -> dict[str, Any]:
+        """Visibility models for the requests with their own keepouts.
+
+        A request's ``radiator_sun_min`` and ``roll_reactions`` replace the
+        nominal model's; every other keepout is the nominal one. A request
+        whose settings match the nominal model gets none.
+
+        Returns
+        -------
+        dict
+            Cleaned target name to its ``Visibility``.
+
+        Raises
+        ------
+        ValueError
+            For a criterion not in ``_REQUEST_CRITERIA``, for two requests
+            for one target with different settings, or when the processor
+            keeps no nominal keywords to build from.
+        """
+        models: dict[str, Any] = {}
+        settings: dict[str, Any] = {}
+        for request in requests:
+            reactions = {
+                name: reaction
+                for name, reaction in (request.roll_reactions or {}).items()
+                if reaction is not None
+            }
+            unknown = set(reactions) - set(self._REQUEST_CRITERIA)
+            if unknown:
+                raise ValueError(
+                    f"{request.target}: unknown roll_reactions "
+                    f"{sorted(unknown)}; expected "
+                    f"{list(self._REQUEST_CRITERIA)}."
+                )
+            own = (request.radiator_sun_min, tuple(sorted(reactions.items())))
+            name = self._clean_name(request.target)
+            if name in settings:
+                if settings[name] != own:
+                    raise ValueError(
+                        f"{request.target}: two requests give it different "
+                        "radiator_sun_min / roll_reactions."
+                    )
+                continue
+            settings[name] = own
+            if request.radiator_sun_min is None and not reactions:
+                continue
+            nominal = getattr(self, "_visibility_kw", None)
+            if nominal is None:
+                raise ValueError(
+                    f"{request.target}: its own radiator_sun_min / "
+                    "roll_reactions need a processor built by "
+                    "ScheduleProcessor()."
+                )
+            kw = dict(nominal)
+            if request.radiator_sun_min is not None:
+                kw["radiator_sun_min"] = self._to_deg(
+                    float(request.radiator_sun_min)
+                )
+            kw["roll_reactions"] = {
+                **(nominal.get("roll_reactions") or {}),
+                **reactions,
+            }
+            if kw == nominal:
+                continue
+            models[name] = Visibility(self.tle_line1, self.tle_line2, **kw)
+            radiator = kw.get("radiator_sun_min")
+            self._print(
+                f"ADD: {request.target}: judged with radiator keepout "
+                + ("N/A" if radiator is None else f"{radiator.value:g} deg")
+                + ", reactions "
+                + ", ".join(
+                    f"{criterion} {reaction}"
+                    for criterion, reaction in kw["roll_reactions"].items()
+                )
+                + " (the target's own; other keepouts nominal)."
+            )
+        return models
+
+    def _place_requests(
+        self,
+        calendar: ScienceCalendar,
+        result: ScienceCalendar,
+        requests: list[ObservationRequest],
+        replace_priority0: bool,
+        overrides: list[str],
+        was_invalid: bool,
+        verbose: bool,
+    ) -> ScienceCalendar:
+        """The work of :meth:`add_observations` once it is set up.
+
+        ``result`` is the copy of ``calendar`` to add to; ``overrides`` the
+        ``Occultation_Overrides`` the new header records.
+        """
+        state: dict[str, Any] = {
+            "had_main": {
+                id(visit)
+                for visit in result.visits
+                if any(seq.is_main for seq in visit.sequences)
+            },
+            "added": [],
+            "changed": [],
+            "number": 0,
+        }
+        self.added_observations = []
+        for request in requests:
+            for window in request.windows:
+                self._add_request_window(
+                    result, request, window, replace_priority0, state
+                )
+
+        result.visits = [visit for visit in result.visits if visit.sequences]
+        added = {id(seq) for seq in state["added"]}
+        if getattr(self, "refine_edges_to_second", False) and added:
+            self._refine_edges_to_second(result, {}, only=added)
+
+        # Payload counts for every observation added or cut here.
+        changed = added | {id(seq) for seq in state["changed"]}
+        for visit in result.visits:
+            for seq in visit.sequences:
+                if id(seq) in changed:
+                    self._update_payload_parameters_sequence(
+                        seq, visit_id=visit.id
+                    )
+
+        self._renumber_ids(result, verbose)
+
+        # One line per window served, on the final times and ids.
+        visit_of = {
+            id(seq): visit.id
+            for visit in result.visits
+            for seq in visit.sequences
+        }
+        for entry in self.added_observations:
+            kept = [s for s in entry.pop("sequences") if id(s) in visit_of]
+            entry["observations"] = len(kept)
+            entry["minutes"] = sum(s.duration.sec for s in kept) / 60.0
+            entry["visits"] = list(
+                dict.fromkeys(visit_of[id(s)] for s in kept)
+            )
+            self._print(
+                f"ADD: {entry['target']} window "
+                f"{entry['window'][0].isot[:16]} to "
+                f"{entry['window'][1].isot[:16]}: visit of "
+                f"{entry['observations']} observation(s), "
+                f"{entry['minutes']:.1f} min"
+                + (
+                    f", in visit(s) {', '.join(entry['visits'])}"
+                    if entry["visits"]
+                    else ""
+                )
+                + "."
+            )
+        self._analyze_processed_calendar(result)
+        self._finalize_gap_report()
+        summary = self.gap_report["processing_summary"]
+        summary["requested_added_observations"] = sum(
+            entry["observations"] for entry in self.added_observations
+        )
+        summary["requested_added_minutes"] = round(
+            sum(entry["minutes"] for entry in self.added_observations), 1
+        )
+        self._print(
+            f"Added observations: {summary['requested_added_observations']} "
+            f"in {len(self.added_observations)} window(s), "
+            f"{summary['requested_added_minutes']} min."
+        )
+
+        settings = dict(
+            (calendar.metadata or {}).get("scheduler_settings") or {}
+        )
+        settings["Occultation_Overrides"] = ",".join(overrides)
+        # The radiator keepouts and roll reactions the additions were judged
+        # by, which from_calendar overrides may have changed, replacing the
+        # trace switches of a header written before v1.8.0 (from_calendar
+        # would otherwise read Drop_Observations_Based_On_Trace over
+        # Trace_Reaction).
+        settings.pop("Trace_Contamination_Tol", None)
+        settings.pop("Drop_Observations_Based_On_Trace", None)
+        settings.update(
+            {
+                key: value
+                for key, value in self._roll_criteria_settings().items()
+                if value is not None
+            }
+        )
+        return self._validate_and_stamp(
+            result, settings, already_invalid=was_invalid
+        )
+
+    def _add_request_window(
+        self,
+        calendar: ScienceCalendar,
+        request: ObservationRequest,
+        window: tuple[Time, Time],
+        replace_priority0: bool,
+        state: dict[str, Any],
+    ) -> None:
+        """Place one request's observations in one of its windows.
+
+        See :meth:`add_observations`; ``state`` carries what earlier windows
+        did (``had_main``, ``added``, ``changed``, ``number``).
+        ``request.replace_priority0``, when set, overrides
+        ``replace_priority0``.
+        """
+        if request.replace_priority0 is not None:
+            replace_priority0 = bool(request.replace_priority0)
+        layout = self._idle_layout(calendar)
+        times, n_minutes = layout["times"], layout["n_minutes"]
+        originals, spans = layout["originals"], layout["spans"]
+        label = (
+            f"{request.target} window {window[0].isot[:16]} to "
+            f"{window[1].isot[:16]}"
+        )
+        first = max(
+            0,
+            int(
+                np.ceil((window[0] - self.window_start).to_value(u.min) - 1e-6)
+            ),
+        )
+        last = min(
+            n_minutes,
+            int(
+                np.floor(
+                    (window[1] - self.window_start).to_value(u.min) + 1e-6
+                )
+            ),
+        )
+
+        # Minutes this request may use, and which of them a priority 0 has.
+        protected = {id(seq) for seq in state["added"]}
+        blocked = np.zeros(n_minutes, dtype=bool)
+        priority0 = np.zeros(n_minutes, dtype=bool)
+        for (_, seq), (a, b) in zip(originals, spans):
+            a, b = max(a, 0), max(min(b, n_minutes), 0)
+            if (
+                replace_priority0
+                and int(seq.priority or 0) == 0
+                and id(seq) not in protected
+            ):
+                priority0[a:b] = True
+            else:
+                blocked[a:b] = True
+        usable = ~blocked
+
+        def _host(start: int, stop: int) -> Visit | None:
+            # A replaced priority 0's visit, else the visit the minutes are
+            # in, else the closer of the visits before and after them.
+            for (visit, seq), (a, b) in zip(originals, spans):
+                if (
+                    a < stop
+                    and b > start
+                    and int(seq.priority or 0) == 0
+                    and id(seq) not in protected
+                ):
+                    return visit
+            prev_k = int(layout["before"][start])
+            next_k = int(layout["after"][stop - 1])
+            if prev_k < 0 and next_k < 0:
+                return None
+            if next_k < 0:
+                return originals[prev_k][0]
+            if prev_k < 0:
+                return originals[next_k][0]
+            closer_before = start - spans[prev_k, 1] <= spans[next_k, 0] - stop
+            return originals[prev_k if closer_before else next_k][0]
+
+        slots: list[tuple[int, int, float | None]] = []
+        if last > first and usable[first:last].any():
+            middle = window[0] + (window[1] - window[0]) / 2
+            coord = request.coordinates(middle).reshape(-1)[0]
+            minutes = times[first:last]
+            candidate = usable[first:last]
+            # The roll each usable minute would fly: its visit's roll for
+            # the target when that visit has it, else one searched for over
+            # the window's other usable minutes.
+            rolls = np.full(last - first, np.nan)
+            for m in np.flatnonzero(candidate):
+                existing = held_roll(
+                    _host(first + m, first + m + 1), request.target
+                )
+                if existing is not None:
+                    rolls[m] = existing
+            searched = candidate & np.isnan(rolls)
+            if searched.any():
+                roll = self._request_roll(
+                    request.target, coord, minutes[searched]
+                )
+                if roll is not None:
+                    rolls[searched] = roll
+                else:
+                    self._print(
+                        f"WARNING: ADD: {label}: no roll sees the target over "
+                        f"its {int(searched.sum())} usable minute(s) outside "
+                        "visits that already fly it; none placed there."
+                    )
+            # A minute without a roll is never placed: the star-tracker
+            # keepouts depend on the roll and could not be checked.
+            candidate = candidate & ~np.isnan(rolls)
+            min_length = int(
+                np.ceil(
+                    max(
+                        request.min_duration_min,
+                        self.min_sequence_duration.sec / 60.0,
+                    )
+                    - 1e-9
+                )
+            )
+            max_length = (
+                None
+                if request.max_duration_min is None
+                else int(np.floor(request.max_duration_min + 1e-9))
+            )
+            slots = [
+                (first + a, first + b, roll)
+                for a, b, roll in self._request_slots(
+                    request,
+                    coord,
+                    times[first : last + 1],
+                    candidate,
+                    rolls,
+                    min_length,
+                    max_length,
+                )
+            ]
+
+        placed = [
+            (
+                start,
+                stop,
+                _host(start, stop),
+                roll,
+                int(priority0[start:stop].sum()),
+            )
+            for start, stop, roll in slots
+        ]
+
+        maximum = request.max_observations_per_window
+        if maximum is not None and len(placed) > maximum:
+            placed = sorted(
+                placed, key=lambda item: (item[0] - item[1], item[4], item[0])
+            )[:maximum]
+            placed.sort(key=lambda item: item[0])
+        minimum = request.min_observations_per_window
+        if minimum is not None and len(placed) < minimum:
+            # Not an error: the window is skipped and the run carries on.
+            self._print(
+                f"WARNING: ADD: {label}: {len(placed)} observation(s) fit, "
+                f"under min_observations_per_window={minimum}; none added "
+                "in this window."
+            )
+            placed = []
+
+        raised = self._raised_by_spans(
+            request.priority_spans,
+            window,
+            [(times[start], times[stop]) for start, stop, *_ in placed],
+        )
+
+        first_added = len(state["added"])
+        for index, (start, stop, host, slot_roll, taken) in enumerate(placed):
+            state["number"] += 1
+            priority = int(request.priority)
+            if index in raised:
+                priority = min(priority + 1, 2)
+            seq = ObservationSequence(
+                id=f"N{state['number']:03d}",
+                target=request.target,
+                priority=priority,
+                start_time=times[start],
+                stop_time=times[stop],
+                ra=0.0,
+                dec=0.0,
+                payload_params={
+                    key: deepcopy(element)
+                    for key, element in request.payload_params.items()
+                },
+                roll=slot_roll,
+            )
+            set_pointing(
+                seq,
+                request.coordinates(
+                    times[start] + (times[stop] - times[start]) / 2
+                ),
+            )
+            if host is None:
+                host = Visit(id=f"N{state['number']:03d}", sequences=[])
+                calendar.visits.append(host)
+            if id(host) not in state["had_main"] and not any(
+                s.is_main for s in host.sequences
+            ):
+                seq.is_main = True
+            if taken:
+                self._replace_priority0(calendar, seq, state)
+            host.sequences.append(seq)
+            host.sequences.sort(key=lambda s: s.start_time)
+            state["added"].append(seq)
+            self._print(
+                f"{self._seq_prefix(host.id, seq)} | ADD: {stop - start} min, "
+                f"priority {seq.priority}"
+                + (
+                    f" (raised from {int(request.priority)} for "
+                    f"{raised[index]})"
+                    if index in raised and seq.priority != request.priority
+                    else ""
+                )
+                + f", joined visit {host.id}"
+                + (
+                    ""
+                    if slot_roll is None
+                    else f" at roll {slot_roll:.1f} deg"
+                )
+                + (" (VisitMain)" if seq.is_main else "")
+                + "."
+            )
+            self._warn_added_roll(host.id, seq, "ADD")
+        # A visit whose only priority 0 was replaced is left empty.
+        calendar.visits = [
+            visit for visit in calendar.visits if visit.sequences
+        ]
+        calendar.visits.sort(key=lambda visit: visit.start_time)
+
+        self.added_observations.append(
+            {
+                "target": request.target,
+                "window": window,
+                "sequences": state["added"][first_added:],
+            }
+        )
+
+    @staticmethod
+    def _raised_by_spans(
+        spans: list[tuple[Time, Time]],
+        window: tuple[Time, Time],
+        edges: list[tuple[Time, Time]],
+    ) -> dict[int, str]:
+        """Which of a window's observations fly one priority higher.
+
+        For each span overlapping ``window``: the observations overlapping
+        it, the last one ending before it and the first one starting after
+        it. A span no observation overlaps still raises its two
+        neighbours.
+
+        Parameters
+        ----------
+        spans : list of (Time, Time)
+            ``ObservationRequest.priority_spans``.
+        window : (Time, Time)
+            The window being served.
+        edges : list of (Time, Time)
+            Start and stop of the window's observations, in time order.
+
+        Returns
+        -------
+        dict
+            Index into ``edges`` to the span that raised it, as
+            ``"YYYY-MM-DDTHH:MM to HH:MM"``.
+        """
+        raised: dict[int, str] = {}
+        for span_start, span_stop in spans:
+            if span_start >= window[1] or span_stop <= window[0]:
+                continue
+            label = f"{span_start.isot[:16]} to {span_stop.isot[11:16]}"
+            before = [k for k, (_, b) in enumerate(edges) if b <= span_start]
+            after = [k for k, (a, _) in enumerate(edges) if a >= span_stop]
+            chosen = [
+                k
+                for k, (a, b) in enumerate(edges)
+                if a < span_stop and b > span_start
+            ]
+            chosen += before[-1:] + after[:1]
+            for k in chosen:
+                raised.setdefault(k, label)
+        return raised
+
+    def _report_roll(self, visit_id: str, target: str, result: dict) -> bool:
+        """Log what the roll criteria say of a target's held roll.
+
+        Parameters
+        ----------
+        visit_id, target : str
+            For the log lines.
+        result : dict
+            The target's entry from ``get_best_roll_per_visit``.
+
+        Returns
+        -------
+        bool
+            True when the target is to leave its visit: no roll sees it
+            for criteria set to "drop" alone.
+        """
+        label = f"Visit {visit_id} / {target}"
+        roll = result["roll_deg"]
+        # A model without a roll table reports no reactions; it only
+        # tells a trace rejection apart.
+        reactions = result.get("reactions") or {
+            "trace": getattr(self, "trace_reaction", "warn")
+        }
+        names = CRITERION_NAMES
+        blocked_by = result.get("blocked_by", [])
+        if blocked_by:
+            best = result.get("trace_best_score", np.nan)
+            detail = (
+                f", best trace score {best:.2f} at "
+                f"{result['trace_best_roll_deg']:.1f} deg"
+                if "trace" in blocked_by and np.isfinite(best)
+                else ""
+            )
+            failing = " and ".join(names.get(n, n) for n in blocked_by)
+            failure = (
+                f"{label}: every roll that sees it fails the {failing}"
+                f"{detail}"
+            )
+            if any(reactions.get(n) == "drop" for n in blocked_by):
+                self._print(f"WARNING: {failure}. Dropped.")
+                return True
+            if any(reactions.get(n) == "warn" for n in blocked_by):
+                self._print(
+                    f"WARNING: {failure}. Kept, flying {roll:.1f} deg."
+                )
+            return False
+        if result["n_scheduled_visible"] == 0:
+            self._print(
+                f"ERROR: {label}: no roll makes any scheduled minute "
+                f"visible; flying {roll:.1f} deg (best for the star "
+                "trackers alone, then for solar power)"
+            )
+            return False
+        counted = result["scheduled"] & np.asarray(result["visible"])
+        for line in describe_warnings(result, counted):
+            self._print(
+                f"WARNING: {label}: roll {roll:.1f} deg fails the {line}."
+            )
+        return False
+
+    def _warn_added_roll(
+        self, visit_id: str, seq: ObservationSequence, kind: str
+    ) -> None:
+        """Log what an added observation's roll fails among the "warn"
+        criteria, over its own minutes and under its own keepout model.
+
+        Parameters
+        ----------
+        visit_id : str
+            The visit it joined.
+        seq : ObservationSequence
+            The addition, with its roll set.
+        kind : str
+            Log tag, e.g. ``"ADD"`` or ``"HIGH-PRI ADD"``.
+        """
+        model = self._visibility_for(seq)
+        # Only a roll table reports criteria; without one there is nothing
+        # to warn about.
+        if seq.roll is None or not hasattr(model, "get_roll_table"):
+            return
+        n_minutes = max(1, int(np.rint(seq.duration.sec / 60.0)))
+        times = seq.start_time + np.arange(n_minutes) * u.min
+        result = check_roll(
+            model,
+            SkyCoord(seq.ra, seq.dec, unit="deg", frame="icrs"),
+            times,
+            seq.roll,
+            self.min_power_frac,
+        )
+        for line in describe_warnings(result, result["visible"]):
+            self._print(
+                f"WARNING: {self._seq_prefix(visit_id, seq)} | {kind}: roll "
+                f"{seq.roll:.1f} deg fails the {line}."
+            )
+
+    def _request_roll(
+        self, target: str, coord: SkyCoord, times: Any
+    ) -> float | None:
+        """:func:`~shortschedule.roll.request_roll` with ``target``'s model
+        (its own keepouts, else the nominal ones) and this run's
+        settings."""
+        model = (getattr(self, "_request_visibility", None) or {}).get(
+            self._clean_name(target), self.visibility
+        )
+        return request_roll(
+            model,
+            coord,
+            times,
+            roll_step=self.roll_step,
+            min_power_frac=self.min_power_frac,
+        )
+
+    def _request_slots(
+        self,
+        request: ObservationRequest,
+        coord: SkyCoord,
+        edges: Any,
+        usable: np.ndarray,
+        rolls: np.ndarray,
+        min_length: int,
+        max_length: int | None,
+    ) -> list[tuple[int, int, float]]:
+        """Observations that fit the usable runs of one window.
+
+        ``edges`` are the window's minute edges, one more than its minutes;
+        ``usable`` and ``rolls`` (NaN for no roll) are per minute. Each run
+        of usable minutes at one roll is judged at that roll: split at its
+        intolerable gaps, its dark ends removed, and cut into parts that
+        open cleanly (start buffers), close on a visible edge and are
+        ``min_length`` to ``max_length`` minutes long. A run with no roll
+        is skipped.
+
+        Returns
+        -------
+        list of (int, int, float)
+            ``[start, stop)`` minute indices into ``edges`` and the roll, in
+            time order.
+        """
+        times = edges[:-1]
+        key = np.where(np.isnan(rolls), -1e9, rolls)
+        change = np.r_[True, (np.diff(key) != 0) | ~usable[1:] | ~usable[:-1]]
+        checks: dict[float, tuple] = {}
+        slots: list[tuple[int, int, float]] = []
+        for a in np.flatnonzero(change & usable):
+            b = a + 1
+            while b < len(usable) and not change[b]:
+                b += 1
+            if np.isnan(rolls[a]):
+                continue
+            roll = float(rolls[a])
+            if key[a] not in checks:
+                probe = ObservationSequence(
+                    id="probe",
+                    target=request.target,
+                    priority=int(request.priority),
+                    start_time=times[0],
+                    stop_time=times[-1],
+                    ra=float(coord.ra.deg),
+                    dec=float(coord.dec.deg),
+                    payload_params={},
+                    roll=roll,
+                )
+                model = self._visibility_for(probe)
+                # At every edge, so a part's stop can be checked too; every
+                # roll criterion per its reaction, the power floor included.
+                visible = check_roll(
+                    model, coord, edges, roll, self.min_power_frac
+                )["visible"]
+                checks[key[a]] = (
+                    model,
+                    visible,
+                    self._start_buffer_requirements(probe, times, coord),
+                )
+            model, visible, requirements = checks[key[a]]
+            seen = visible[a:b]
+            if not seen.any():
+                continue
+            gaps = self._find_nonvisible_gaps(seen)
+            # A gap at either end of the run is not inside an observation.
+            tolerable = [
+                0 < gap_start
+                and gap_end < len(seen)
+                and self._is_gap_tolerable(
+                    coord,
+                    times[a:b],
+                    gap_start,
+                    gap_end - gap_start,
+                    roll=roll,
+                    visibility=model,
+                )
+                for gap_start, gap_end in gaps
+            ]
+            segment_start = 0
+            segments = []
+            for (gap_start, gap_end), ok in zip(gaps, tolerable):
+                if not ok:
+                    if gap_start > segment_start:
+                        segments.append((segment_start, gap_start))
+                    segment_start = gap_end
+            if segment_start < len(seen):
+                segments.append((segment_start, len(seen)))
+            for start, stop in segments:
+                slots.extend(
+                    (part_start, part_stop, roll)
+                    for part_start, part_stop in self._split_slot(
+                        int(a + start),
+                        int(a + stop),
+                        visible,
+                        requirements,
+                        min_length,
+                        max_length,
+                    )
+                )
+        return slots
+
+    def _split_slot(
+        self,
+        start: int,
+        stop: int,
+        visible: np.ndarray,
+        requirements: list[tuple[str, int, np.ndarray]],
+        min_length: int,
+        max_length: int | None,
+    ) -> list[tuple[int, int]]:
+        """Cut ``[start, stop)`` into observations that open cleanly.
+
+        Each part starts at the first visible minute that clears the start
+        buffers, is at most ``max_length`` long (the stretch left is shared
+        out equally) and ends on a minute visible at both its start and its
+        stop, so the part's stop edge is visible too; one under
+        ``min_length`` is dropped. ``visible`` is per minute edge, one
+        longer than the minutes.
+        """
+        parts = []
+        while start < stop:
+            # Walk the start to a visible minute clearing every buffer.
+            while start < stop:
+                offset = (
+                    self._first_clean_start(
+                        [
+                            (name, buffer, ok[start:stop])
+                            for name, buffer, ok in requirements
+                        ],
+                        stop - start,
+                    )
+                    if requirements
+                    else 0
+                )
+                if offset is None:
+                    return parts
+                start += offset
+                if start < stop and not visible[start]:
+                    start += 1
+                    continue
+                break
+            remaining = stop - start
+            if remaining < min_length:
+                return parts
+            end = stop
+            if max_length is not None and remaining > max_length:
+                pieces = int(np.ceil(remaining / max_length))
+                end = start + int(np.ceil(remaining / pieces))
+            tail = end
+            while tail > start and not (visible[tail - 1] and visible[tail]):
+                tail -= 1
+            if tail - start >= min_length:
+                parts.append((start, tail))
+            start = end
+        return parts
+
+    def _replace_priority0(
+        self,
+        calendar: ScienceCalendar,
+        new: ObservationSequence,
+        state: dict[str, Any],
+    ) -> None:
+        """Cut every priority 0 the ``new`` observation overlaps around it.
+
+        See :meth:`add_observations`. The parts left are recorded in
+        ``state["changed"]`` for their payload counts.
+        """
+        protected = {id(seq) for seq in state["added"]}
+        for visit in calendar.visits:
+            for seq in list(visit.sequences):
+                if (
+                    int(seq.priority or 0) != 0
+                    or id(seq) in protected
+                    or seq.stop_time <= new.start_time
+                    or seq.start_time >= new.stop_time
+                ):
+                    continue
+                what = (
+                    f"{seq.target} (visit {visit.id}, observation {seq.id}, "
+                    f"{seq.start_time.isot[:19]} to "
+                    f"{seq.stop_time.isot[:19]})"
+                )
+                parts = []
+                if seq.start_time < new.start_time:
+                    parts.append((seq.start_time, new.start_time))
+                if seq.stop_time > new.stop_time:
+                    after = new.stop_time
+                    n_mins = int(np.rint((seq.stop_time - after).sec / 60.0))
+                    coord = SkyCoord(seq.ra, seq.dec, frame="icrs", unit="deg")
+                    requirements = self._start_buffer_requirements(
+                        seq, after + np.arange(max(n_mins, 1)) * u.min, coord
+                    )
+                    offset = (
+                        self._first_clean_start(requirements, n_mins)
+                        if requirements
+                        else 0
+                    )
+                    if offset is not None:
+                        parts.append((after + offset * u.min, seq.stop_time))
+                parts = [
+                    (a, b)
+                    for a, b in parts
+                    if not self._below_minimum_duration(b - a)
+                ]
+                visit.sequences.remove(seq)
+                if not parts:
+                    self._print(
+                        f"WARNING: REPLACE PRIORITY 0: {what} dropped for "
+                        f"{new.target} at {new.start_time.isot[:19]}."
+                    )
+                    continue
+                for index, (a, b) in enumerate(parts):
+                    piece = seq.copy()
+                    if index:
+                        piece.id = f"{seq.id}b"
+                    piece.start_time, piece.stop_time = a, b
+                    visit.sequences.append(piece)
+                    state["changed"].append(piece)
+                visit.sequences.sort(key=lambda s: s.start_time)
+                kept = " and ".join(
+                    f"{a.isot[11:19]} to {b.isot[11:19]}" for a, b in parts
+                )
+                self._print(
+                    f"WARNING: REPLACE PRIORITY 0: {what} truncated to "
+                    f"{kept} for {new.target} at "
+                    f"{new.start_time.isot[:19]}."
+                )
+
     # Tolerances used when deciding whether two sequences can be merged.
     _MERGE_ADJACENCY_TOL_SEC = 1.0  # max stop-to-start gap (seconds)
     _MERGE_POINTING_TOL_DEG = 1e-6  # max RA/Dec difference (degrees)
     _MERGE_ROLL_TOL_DEG = 1e-6  # max roll difference (degrees)
+
+    def _make_ids_unique(self, calendar: ScienceCalendar) -> int:
+        """Rename repeated visit and observation IDs, in place.
+
+        The passes find an observation by its visit ID and its own ID
+        (``replace_sequence``, the long-term timing, the drop
+        bookkeeping), so two observations sharing both would overwrite
+        each other: the first is lost and the second appears twice. A
+        long-term calendar can repeat an ID within a visit. Every repeat
+        after the first gets a letter suffix (``019`` -> ``019b``), with a
+        warning; :meth:`_renumber_ids` gives the final IDs at the end.
+
+        Parameters
+        ----------
+        calendar : ScienceCalendar
+
+        Returns
+        -------
+        int
+            Number of IDs renamed.
+        """
+
+        def _unique(base: str, taken: set[str]) -> str:
+            for letter in "bcdefghijklmnopqrstuvwxyz":
+                if f"{base}{letter}" not in taken:
+                    return f"{base}{letter}"
+            number = 2
+            while f"{base}_{number}" in taken:
+                number += 1
+            return f"{base}_{number}"
+
+        renamed = 0
+        visit_ids = {visit.id for visit in calendar.visits}
+        seen_visits: set[str] = set()
+        for visit in calendar.visits:
+            if visit.id in seen_visits:
+                new_id = _unique(visit.id, visit_ids)
+                self._print(
+                    f"WARNING: visit ID {visit.id} is repeated in the "
+                    f"long-term calendar; this visit (first observation "
+                    f"{visit.sequences[0].target if visit.sequences else '-'}"
+                    f") is renamed {new_id} for the run."
+                )
+                visit.id = new_id
+                visit_ids.add(new_id)
+                renamed += 1
+            seen_visits.add(visit.id)
+
+            seq_ids = {seq.id for seq in visit.sequences}
+            first: dict[str, ObservationSequence] = {}
+            for seq in visit.sequences:
+                if seq.id not in first:
+                    first[seq.id] = seq
+                    continue
+                other = first[seq.id]
+                new_id = _unique(seq.id, seq_ids)
+                self._print(
+                    f"WARNING: visit {visit.id} repeats observation ID "
+                    f"{seq.id}: {other.target} ({other.start_time.isot[:19]}"
+                    f" to {other.stop_time.isot[:19]}) and {seq.target} "
+                    f"({seq.start_time.isot[:19]} to "
+                    f"{seq.stop_time.isot[:19]}); the second is renamed "
+                    f"{new_id} for the run."
+                )
+                seq.id = new_id
+                seq_ids.add(new_id)
+                first[new_id] = seq
+                renamed += 1
+        return renamed
 
     def _renumber_ids(
         self, calendar: ScienceCalendar, verbose: bool = False
@@ -2002,13 +3475,11 @@ class ScheduleProcessor:
 
         # One roll per target per visit, chosen by pandoravisibility and
         # written onto the sequences, so every pass below judges an
-        # observation at the roll it will fly. A target whose every
-        # observable roll fails the NIRDA trace check is reported, and with
-        # drop_observations_based_on_trace dropped from the visit here,
-        # before trimming and growth, so neighbors can use the time. A
-        # fixed roll is not trace checked, so later passes see a kept one
-        # as visible.
-        trace_dropped = 0
+        # observation at the roll it will fly. A roll criterion set to
+        # "warn" that the held roll fails is logged. A target that only
+        # criteria set to "drop" keep from every roll leaves its visit
+        # here, before trimming and growth, so neighbors can use the time.
+        criteria_dropped = 0
         for visit in self._progress(
             working_calendar.visits,
             desc="Roll sweep",
@@ -2026,10 +3497,12 @@ class ScheduleProcessor:
                     self, "_occultation_override_names", frozenset()
                 ),
                 growth_margin_minutes=self.max_movement_minutes,
+                st_gap_tolerance=self.st_gap_tolerance,
+                earthlimb_gap_tolerance=self.earthlimb_gap_tolerance,
             )
-            blocked = set()
+            dropped = set()
             for target, result in visit_rolls.items():
-                contamination = result.get("trace_contamination", np.nan)
+                trace_score = result.get("trace_score", np.nan)
                 self._print(
                     f"  Visit {visit.id} / {target}: roll "
                     f"{result['roll_deg']:.1f} deg, "
@@ -2037,53 +3510,26 @@ class ScheduleProcessor:
                     f"{int(result['scheduled'].sum())} scheduled minutes "
                     "visible"
                     + (
-                        f", trace contamination {contamination:.1e}"
-                        if np.isfinite(contamination)
+                        f", trace score {trace_score:.2f}"
+                        if np.isfinite(trace_score)
                         else ""
                     )
                 )
-                if result["trace_blocked"]:
-                    failure = (
-                        f"Visit {visit.id} / {target}: every roll that sees "
-                        "it fails the NIRDA trace check (tolerance "
-                        f"{self.visibility.trace_contamination_tol:g}); "
-                        f"best ranked roll {result['roll_deg']:.1f} deg "
-                        f"has contamination {contamination:.1e}, the "
-                        "cleanest roll "
-                        f"{result['trace_min_roll_deg']:.1f} deg has "
-                        f"{result['trace_min_contamination']:.1e}"
-                    )
-                    if getattr(
-                        self, "drop_observations_based_on_trace", False
-                    ):
-                        blocked.add(target)
-                        self._print(f"WARNING: {failure}. Dropped.")
-                    else:
-                        self._print(
-                            f"ERROR: {failure}. Kept, flying "
-                            f"{result['roll_deg']:.1f} deg "
-                            "(drop_observations_based_on_trace is off)."
-                        )
-                elif result["n_scheduled_visible"] == 0:
-                    self._print(
-                        f"ERROR: Visit {visit.id} / {target}: no roll "
-                        "makes any scheduled minute visible; flying "
-                        f"{result['roll_deg']:.1f} deg (best for the star "
-                        "trackers alone, then for solar power)"
-                    )
-            if blocked:
-                kept = [s for s in visit.sequences if s.target not in blocked]
-                trace_dropped += len(visit.sequences) - len(kept)
+                if self._report_roll(visit.id, target, result):
+                    dropped.add(target)
+            if dropped:
+                kept = [s for s in visit.sequences if s.target not in dropped]
+                criteria_dropped += len(visit.sequences) - len(kept)
                 visit.sequences = kept
-        if trace_dropped:
+        if criteria_dropped:
             # Only visits the drop emptied can be empty here.
             working_calendar.visits = [
                 visit for visit in working_calendar.visits if visit.sequences
             ]
         if getattr(self, "gap_report", None):
             self.gap_report["processing_summary"][
-                "trace_dropped"
-            ] = trace_dropped
+                "criteria_dropped"
+            ] = criteria_dropped
 
         # Each priority-2 transit's coverage as the long-term calendar
         # placed it, at the rolls now held, for the report at the end.
@@ -2124,6 +3570,11 @@ class ScheduleProcessor:
                 for visit in working_calendar.visits
                 for seq in visit.sequences
             }
+
+        # A "drop" criterion failing at the roll flown takes the minutes it
+        # fails: each observation it shortens is truncated to what is left,
+        # or dropped when that is under the minimum, with a warning.
+        working_calendar = self._truncate_to_drop_criteria(working_calendar)
 
         # Trim each observation back to the visible time it actually has:
         # first trailing dark minutes, then any dark stretch in the middle
@@ -2306,7 +3757,9 @@ class ScheduleProcessor:
         -------
         pandoravisibility.Visibility
             For a high-priority addition (``is_added``), the additions
-            model. Otherwise the occultation model when one is configured
+            model. For a target :meth:`add_observations` was given its own
+            keepouts for, that target's model. Otherwise the occultation
+            model when one is configured
             and this is neither its visit's main target nor named in
             ``occultation_overrides``, else the nominal model.
         """
@@ -2315,6 +3768,11 @@ class ScheduleProcessor:
                 getattr(self, "high_priority_adds_visibility", None)
                 or self.visibility
             )
+        own = (getattr(self, "_request_visibility", None) or {}).get(
+            self._clean_name(seq.target)
+        )
+        if own is not None:
+            return own
         occultation = getattr(self, "occultation_visibility", None)
         if (
             occultation is not None
@@ -2597,13 +4055,17 @@ class ScheduleProcessor:
     ) -> bool:
         """Check whether a non-visible gap is short enough to tolerate.
 
-        Uses ``get_all_constraints`` at the first non-visible minute to
-        identify which boresight constraint(s) failed, checks the star
-        tracker separately at *roll* (see :meth:`_star_tracker_failed`),
-        then compares the gap length against the matching tolerance
-        (``earthlimb_gap_tolerance`` or ``st_gap_tolerance``). Only the
-        boresight verdicts are read from the first call; the tracker one
-        depends on roll and is taken from the second.
+        A model with a roll table (pandoravisibility >= 2.2.0) is asked for
+        one at *roll* over every minute of the gap, judged by
+        :func:`~shortschedule.roll.gap_tolerable`, the rule the roll
+        search fills gaps by: every minute fails only the Earth limb or the
+        star trackers, and the gap is no longer than the matching
+        tolerance (``earthlimb_gap_tolerance``, ``st_gap_tolerance``, or
+        the smaller when it touches both).
+
+        Otherwise, or with no roll yet, only the first dark minute is read:
+        ``get_all_constraints`` there for the boresight keepouts, and the
+        star trackers at *roll* (see :meth:`_star_tracker_failed`).
 
         If both tolerances are zero (the default), every gap is
         intolerable and this returns False immediately.
@@ -2615,6 +4077,25 @@ class ScheduleProcessor:
             return False
 
         model = visibility or self.visibility
+        if roll is not None and hasattr(model, "get_roll_table"):
+            gap_times = times[gap_start : gap_start + gap_length]
+            try:
+                # No power floor: the roll already met it over the whole
+                # observation, which a few minutes need not repeat. Not
+                # pruned: every gap minute is dark, so pruning would stop
+                # at the first failing "drop" criterion and leave the
+                # later ones (the radiator) reading as failed.
+                table = model.get_roll_table(
+                    target_coord, gap_times, rolls=roll * u.deg, prune=False
+                )
+            except Exception as exc:
+                self._print(
+                    f"ERROR: gap check failed at {gap_times[0].isot} for "
+                    f"RA/Dec {target_coord.ra.deg:.4f}/"
+                    f"{target_coord.dec.deg:.4f}, roll {roll}: {exc}"
+                )
+                return False
+            return gap_tolerable(table, 0, st_tol, el_tol)
         try:
             constraints = model.get_all_constraints(
                 target_coord, times[gap_start]
@@ -2644,6 +4125,153 @@ class ScheduleProcessor:
 
         return False
 
+    def _truncate_to_drop_criteria(
+        self, calendar: ScienceCalendar
+    ) -> ScienceCalendar:
+        """Truncate or drop observations a "drop" roll criterion cuts.
+
+        Each observation is judged minute by minute at the roll it flies
+        (``roll.check_roll``). Its longest usable block is found twice: on
+        the boresight keepouts alone, and with every roll criterion set to
+        "drop" too. A dark stretch the gap tolerances accept counts as
+        usable wherever it falls, as in the trims (the start buffers judge
+        the opening later), so only failures the tolerances do not cover
+        count. Where the criteria make the block shorter, the observation
+        is truncated to the shorter block (a warning naming the criteria
+        and the minutes cut) or, when that is under
+        ``min_sequence_duration``, dropped (a warning), whatever its
+        priority: a "drop" criterion is a hard limit. Darkness from the
+        boresight alone is left to the trims that follow. Observations
+        with no roll, or judged by a model without a roll table, are
+        skipped.
+
+        Counted in the gap report as ``criteria_truncated`` and
+        ``criteria_dropped``.
+        """
+        working_cal = deepcopy(calendar)
+        dropped: set[tuple[str, str]] = set()
+        truncated = 0
+        min_minutes = int(np.rint(self.min_sequence_duration.sec / 60.0))
+        for visit in working_cal.visits:
+            for seq in list(visit.sequences):
+                model = self._visibility_for(seq)
+                n_minutes = int(np.rint(seq.duration.sec / 60.0))
+                if (
+                    seq.roll is None
+                    or n_minutes <= 0
+                    or not hasattr(model, "get_roll_table")
+                ):
+                    continue
+                coord = SkyCoord(seq.ra, seq.dec, frame="icrs", unit="deg")
+                times = seq.start_time + np.arange(n_minutes) * u.min
+                result = check_roll(
+                    model, coord, times, seq.roll, self.min_power_frac
+                )
+                visible = np.asarray(result["visible"], dtype=bool)
+                boresight = np.broadcast_to(
+                    np.asarray(
+                        result.get("boresight_visible", visible), dtype=bool
+                    ),
+                    visible.shape,
+                )
+
+                def block(mask):
+                    # The longest run of usable minutes: visible, or in a
+                    # gap the tolerances accept.
+                    usable = mask.copy()
+                    for gap_start, gap_end in self._find_nonvisible_gaps(mask):
+                        if self._is_gap_tolerable(
+                            coord,
+                            times,
+                            gap_start,
+                            gap_end - gap_start,
+                            roll=seq.roll,
+                            visibility=model,
+                        ):
+                            usable[gap_start:gap_end] = True
+                    edges = np.flatnonzero(
+                        np.diff(np.r_[0, usable.astype(int), 0])
+                    )
+                    runs = list(zip(edges[::2], edges[1::2]))
+                    if not runs:
+                        return None
+                    start, stop = max(runs, key=lambda run: run[1] - run[0])
+                    return int(start), int(stop)
+
+                before = block(boresight)
+                after = block(visible)
+                length_before = 0 if before is None else before[1] - before[0]
+                length_after = 0 if after is None else after[1] - after[0]
+                if length_after >= length_before:
+                    continue
+                failing = [
+                    name
+                    for name, reaction in result["reactions"].items()
+                    if reaction == "drop"
+                    and np.any(result["failures"][name] & boresight)
+                ]
+                names = " and ".join(
+                    CRITERION_NAMES.get(name, name) for name in failing
+                )
+                lost = int((boresight & ~visible).sum())
+                message = (
+                    f"{self._seq_prefix(visit.id, seq)} | DROP CRITERIA: "
+                    f"roll {seq.roll:.1f} deg fails the {names} on {lost} of "
+                    f"{n_minutes} min"
+                )
+                if length_after < min_minutes:
+                    self._print(
+                        f"WARNING: {message}; {length_after} usable min "
+                        f"left, under {min_minutes} min. Dropped."
+                    )
+                    dropped.add((visit.id, seq.id))
+                    continue
+                start, stop = after
+                trimmed = self._build_trimmed_sequence(seq, start, stop)
+                if trimmed is None:
+                    continue
+                if before[0] <= start and stop <= before[1]:
+                    cut = " and ".join(
+                        f"{n} min off the {end}"
+                        for n, end in (
+                            (start - before[0], "head"),
+                            (before[1] - stop, "tail"),
+                        )
+                        if n
+                    )
+                else:
+                    cut = f"minutes {start} to {stop} kept"
+                self._print(
+                    f"WARNING: {message}; truncated to {stop - start} of "
+                    f"its {length_before} usable min ({cut})."
+                )
+                working_cal.replace_sequence(visit.id, seq.id, trimmed)
+                self._note_timing(
+                    visit.id,
+                    seq.id,
+                    f"truncated to the minutes the {names} allow",
+                )
+                truncated += 1
+        if dropped:
+            for visit in working_cal.visits:
+                visit.sequences = [
+                    seq
+                    for seq in visit.sequences
+                    if (visit.id, seq.id) not in dropped
+                ]
+            working_cal.visits = [
+                visit for visit in working_cal.visits if visit.sequences
+            ]
+        if getattr(self, "gap_report", None):
+            summary = self.gap_report["processing_summary"]
+            summary["criteria_truncated"] = (
+                summary.get("criteria_truncated", 0) + truncated
+            )
+            summary["criteria_dropped"] = summary.get(
+                "criteria_dropped", 0
+            ) + len(dropped)
+        return working_cal
+
     def _trim_to_longest_visible_block(
         self, calendar: ScienceCalendar
     ) -> ScienceCalendar:
@@ -2664,8 +4292,15 @@ class ScheduleProcessor:
         After trimming, the method attempts to extend neighboring
         sequences to reclaim the freed time (where those neighbors
         are visible).
+
+        A sequence whose best span is under ``min_sequence_duration`` (or
+        that has no visible span) cannot be trimmed to it. With
+        ``drop_priority0`` a priority 0 one is dropped, freeing its time
+        for the growth pass; any other is left unchanged with an error, as
+        it will fly its dark minutes.
         """
         working_cal = deepcopy(calendar)
+        too_dark: set[tuple[str, str]] = set()
 
         # Collect all sequences globally, sorted by start_time.
         all_sequences: list[tuple[str, ObservationSequence]] = []
@@ -2707,7 +4342,31 @@ class ScheduleProcessor:
                 gaps,
                 gap_tolerable,
             )
-            if best_window is None:
+            kept = (
+                0 if best_window is None else best_window[1] - best_window[0]
+            )
+            if self._below_minimum_duration(
+                TimeDelta(kept * 60, format="sec")
+            ):
+                message = (
+                    f"{self._seq_prefix(visit_id, seq)} | VISIBILITY: "
+                    f"{int((~vis_arr).sum())} of {len(vis_arr)} min are not "
+                    "visible, and the longest visible block within the gap "
+                    f"tolerances is {kept} min, under "
+                    f"{self.min_sequence_duration.sec / 60:.0f} min"
+                )
+                if int(seq.priority or 0) == 0 and getattr(
+                    self, "drop_priority0", False
+                ):
+                    too_dark.add((visit_id, seq.id))
+                    self._print(
+                        f"WARNING: {message}. Dropped (drop_priority0)."
+                    )
+                else:
+                    self._print(
+                        f"ERROR: {message}. Left unchanged; it will fly its "
+                        "dark minutes."
+                    )
                 continue
 
             trimmed = self._build_trimmed_sequence(seq, *best_window)
@@ -2752,6 +4411,22 @@ class ScheduleProcessor:
                 trimmed.stop_time,
                 seq.stop_time,
             )
+
+        if too_dark:
+            for visit in working_cal.visits:
+                visit.sequences = [
+                    seq
+                    for seq in visit.sequences
+                    if (visit.id, seq.id) not in too_dark
+                ]
+            working_cal.visits = [
+                visit for visit in working_cal.visits if visit.sequences
+            ]
+            if getattr(self, "gap_report", None):
+                summary = self.gap_report["processing_summary"]
+                summary["priority_0_dropped"] = summary.get(
+                    "priority_0_dropped", 0
+                ) + len(too_dark)
 
         return working_cal
 
@@ -3438,6 +5113,7 @@ class ScheduleProcessor:
         calendar: ScienceCalendar,
         original_timing: dict[Any, Any],
         added_only: bool = False,
+        only: Any = None,
     ) -> ScienceCalendar:
         """Move each start and stop to the second visibility puts it at.
 
@@ -3479,6 +5155,9 @@ class ScheduleProcessor:
             Refine only high-priority additions (``is_added``); every other
             observation still bounds its neighbors but is not moved, as it
             was refined already. Default False.
+        only : collection of int, optional
+            Like ``added_only``, for the observations whose ``id()`` is in
+            it (``add_observations``). Default None, every observation.
 
         Returns
         -------
@@ -3508,6 +5187,8 @@ class ScheduleProcessor:
             )
         ):
             if added_only and not getattr(seq, "is_added", False):
+                continue
+            if only is not None and id(seq) not in only:
                 continue
             start, stop = seq.start_time, seq.stop_time
             coord = SkyCoord(seq.ra, seq.dec, frame="icrs", unit="deg")
@@ -3653,7 +5334,8 @@ class ScheduleProcessor:
         ) + len(dropped)
         self._print(
             f"Refined edges to the second"
-            f"{' (high-priority additions)' if added_only else ''}: "
+            f"{' (high-priority additions)' if added_only else ''}"
+            f"{' (added observations)' if only is not None else ''}: "
             f"{moved_in} boundaries pulled in "
             f"({seconds_in} s), {moved_out} pushed out ({seconds_out} s), "
             f"{len(dropped)} priority-0 observation(s) dropped."
@@ -5679,6 +7361,49 @@ class ScheduleProcessor:
     # ------------------------------------------------------------------
     # Logging
     # ------------------------------------------------------------------
+    def _roll_criteria_settings(self) -> dict[str, str | None]:
+        """Header attributes for the radiator keepouts and roll reactions.
+
+        The radiator angles as applied (0 is off), the occultation one
+        being the nominal one when every target flies the nominal model,
+        the five reactions, and the roll warn tolerance.
+
+        Returns
+        -------
+        dict
+            Header attribute name to formatted value (None for a reaction
+            that is not set).
+        """
+        nominal = self.visibility
+        occultation = getattr(self, "occultation_visibility", None) or nominal
+
+        def angle(model):
+            value = getattr(model, "radiator_sun_min", None)
+            if value is None:
+                return "0"
+            return f"{float(getattr(value, 'value', value)):g}"
+
+        settings = {
+            "Radiator_Sun_Min_Deg": angle(nominal),
+            "Occultation_Radiator_Sun_Min_Deg": angle(occultation),
+        }
+        for name in (
+            "power",
+            "star_tracker",
+            "trace",
+            "radiator",
+            "radiator_occultation",
+        ):
+            # e.g. star_tracker -> Star_Tracker_Reaction
+            settings[f"{name.title()}_Reaction"] = getattr(
+                self, f"{name}_reaction", None
+            )
+        tolerance = getattr(nominal, "roll_warn_tolerance", None)
+        settings["Roll_Warn_Tolerance"] = (
+            None if tolerance is None else f"{float(tolerance):g}"
+        )
+        return settings
+
     def _settings_for_header(self) -> dict[str, str]:
         """The keepouts and tolerances this run actually applied.
 
@@ -5710,11 +7435,18 @@ class ScheduleProcessor:
             "ST_Sun_Min_Deg": angle(nominal, "st_sun_min"),
             "ST_Moon_Min_Deg": angle(nominal, "st_moon_min"),
             "ST_Earthlimb_Min_Deg": angle(nominal, "st_earthlimb_min"),
+            # Per-tracker limits: absent when unset (both use ST_Earthlimb).
+            "ST1_Earthlimb_Min_Deg": angle(nominal, "st1_earthlimb_min"),
+            "ST2_Earthlimb_Min_Deg": angle(nominal, "st2_earthlimb_min"),
+            "Mars_Min_Deg": angle(nominal, "mars_min"),
+            "Jupiter_Min_Deg": angle(nominal, "jupiter_min"),
             "Use_Dynamic_Earthlimb": str(
                 bool(getattr(nominal, "use_dynamic_earthlimb", False))
             ),
-            "Occultation_Earthlimb_Min_Deg": angle(
-                getattr(self, "occultation_visibility", None), "earthlimb_min"
+            "Occultation_Earthlimb_Min_Deg": (
+                None
+                if getattr(self, "occultation_earthlimb_min", None) is None
+                else f"{float(self.occultation_earthlimb_min):g}"
             ),
             "Occultation_Overrides": (
                 ",".join(self.occultation_overrides)
@@ -5742,15 +7474,10 @@ class ScheduleProcessor:
             ),
         }
         if getattr(nominal, "use_trace_sweep", False):
-            settings["Trace_Contamination_Tol"] = (
-                f"{float(nominal.trace_contamination_tol):g}"
-            )
             settings["Trace_NIRDA_ROI"] = (
                 f"{nominal.nirda_roi_x}x{nominal.nirda_roi_y}"
             )
-            settings["Drop_Observations_Based_On_Trace"] = str(
-                bool(getattr(self, "drop_observations_based_on_trace", False))
-            )
+        settings.update(self._roll_criteria_settings())
         transit_on = bool(
             getattr(self, "transit_ephemerides", None)
             and getattr(self, "transit_duration_constraint_min", 0)
@@ -5877,6 +7604,7 @@ class ScheduleProcessor:
         # on if/what went wrong during the run. Reset once per run.
         self._error_counter = _ErrorCountingHandler()
         logger.addHandler(self._error_counter)
+        self._run_log_pending = False
 
         # Resolve the log file base path.
         base = (
@@ -5985,7 +7713,8 @@ class ScheduleProcessor:
                 "minutes_grown_at_stops": 0,
                 "minutes_taken_from_lower_priority": 0,
                 "priority_0_dropped": 0,
-                "trace_dropped": 0,
+                "criteria_dropped": 0,
+                "criteria_truncated": 0,
                 "transit_changes_refused": 0,
                 "boundaries_clamped": 0,
                 "overlaps_repaired": 0,

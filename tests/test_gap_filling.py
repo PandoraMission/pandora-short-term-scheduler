@@ -9,6 +9,7 @@ Covers:
 
 # Third-party
 import numpy as np
+import pytest
 from astropy import units as u
 from astropy.coordinates import SkyCoord
 from astropy.time import Time, TimeDelta
@@ -17,6 +18,7 @@ from astropy.time import Time, TimeDelta
 from shortschedule.models import ObservationSequence, ScienceCalendar, Visit
 from shortschedule.scheduler import ScheduleProcessor, _find_false_blocks
 from tests.doubles import answers_visibility
+from tests.test_roll import _gap_table
 
 # ================================================================
 # Helpers
@@ -435,8 +437,9 @@ class TestTrimToLongestVisibleBlock:
         assert abs((out.start_time - expected_start).sec) < 1
         assert abs((out.stop_time - expected_stop).sec) < 1
 
-    def test_entirely_non_visible_skipped(self):
-        """Entirely non-visible sequence is left as-is."""
+    def test_entirely_non_visible_skipped(self, capsys):
+        """Entirely non-visible priority 1 sequence is left as-is, with an
+        error."""
         pattern = np.zeros(30, dtype=bool)
         dummy = DummyVisibilityPattern("L1", "L2", pattern=pattern)
         proc = self._make_processor(dummy)
@@ -448,9 +451,11 @@ class TestTrimToLongestVisibleBlock:
         out = result.visits[0].sequences[0]
         assert out.start_time == seq.start_time
         assert out.stop_time == seq.stop_time
+        assert "30 of 30 min are not visible" in capsys.readouterr().out
 
-    def test_skip_if_longest_block_too_short(self):
-        """If longest visible block < min_sequence_duration, skip."""
+    def test_skip_if_longest_block_too_short(self, capsys):
+        """If longest visible block < min_sequence_duration, a priority 1
+        sequence is left unchanged and the dark minutes are reported."""
         # 20-min seq, only 5 min visible -> too short (min is 8)
         pattern = np.zeros(20, dtype=bool)
         pattern[5:10] = True  # 5-min visible block
@@ -465,6 +470,70 @@ class TestTrimToLongestVisibleBlock:
         # Should be unchanged since longest visible block < 8 min
         assert out.start_time == seq.start_time
         assert out.stop_time == seq.stop_time
+        printed = capsys.readouterr().out
+        assert "ERROR" in printed
+        assert "15 of 20 min are not visible" in printed
+        assert "longest visible block within the gap tolerances is 5 min" in (
+            printed
+        )
+
+    @pytest.mark.parametrize("drop_priority0", [True, False])
+    def test_short_block_priority0(self, drop_priority0, capsys):
+        """A priority 0 sequence too dark to trim is dropped with
+        drop_priority0 (its visit too, once empty), else kept."""
+        pattern = np.zeros(20, dtype=bool)
+        pattern[0:7] = True  # 7 visible, then a 13-min dark tail
+        dummy = DummyVisibilityPattern("L1", "L2", pattern=pattern)
+        proc = self._make_processor(dummy)
+        proc.drop_priority0 = drop_priority0
+
+        filler = _make_seq("s1", "F", start_min=0, duration_min=20)
+        filler.priority = 0
+        later = _make_seq("s2", "T", start_min=30, duration_min=20)
+        cal = ScienceCalendar(
+            metadata={},
+            visits=[
+                Visit(id="v1", sequences=[filler]),
+                Visit(id="v2", sequences=[later]),
+            ],
+        )
+        result = proc._trim_to_longest_visible_block(cal)
+
+        ids = [s.id for v in result.visits for s in v.sequences]
+        printed = capsys.readouterr().out
+        summary = proc.gap_report["processing_summary"]
+        if drop_priority0:
+            assert ids == ["s2"]
+            assert [v.id for v in result.visits] == ["v2"]
+            assert "Dropped (drop_priority0)" in printed
+            assert summary["priority_0_dropped"] == 1
+        else:
+            assert ids == ["s1", "s2"]
+            assert "ERROR" in printed
+            assert "priority_0_dropped" not in summary
+        # The input calendar is untouched
+        assert [s.id for v in cal.visits for s in v.sequences] == ["s1", "s2"]
+
+    def test_trim_then_drop_in_one_pass(self, capsys):
+        """A trimmed observation followed by one too dark to trim: the first
+        is trimmed, the second (priority 0) dropped."""
+        pattern = np.ones(60, dtype=bool)
+        pattern[0:5] = False  # s1: dark head, then 15 visible
+        pattern[30:43] = False  # s2: 13 dark, then 7 visible
+        dummy = DummyVisibilityPattern("L1", "L2", pattern=pattern)
+        proc = self._make_processor(dummy)
+        proc.drop_priority0 = True
+
+        first = _make_seq("s1", "T", start_min=0, duration_min=20)
+        filler = _make_seq("s2", "F", start_min=30, duration_min=20)
+        filler.priority = 0
+        cal = _make_calendar([first, filler])
+        result = proc._trim_to_longest_visible_block(cal)
+
+        out = result.visits[0].sequences
+        assert [s.id for s in out] == ["s1"]
+        assert out[0].start_time == first.start_time + 5 * u.min
+        assert "Dropped (drop_priority0)" in capsys.readouterr().out
 
     def test_prev_seq_extended_forward(self):
         """Previous sequence extends into freed gap at start."""
@@ -1253,3 +1322,138 @@ class TestGapToleranceUsesObservationRoll:
         # would be the unsafe guess, so the gap is treated as intolerable.
         assert result is False
         assert "star-tracker check failed" in capsys.readouterr().out
+
+
+class _TableVis:
+    """A model with a roll table: ``table`` over the gap, rolls noted."""
+
+    def __init__(self, table):
+        self.table = table
+        self.asked = []
+
+    def get_roll_table(self, coord, times, *, rolls=None, **kwargs):
+        self.asked.append((len(times), rolls))
+        self.kwargs = kwargs
+        return self.table
+
+
+class TestGapToleranceFromTheTable:
+    """With a roll table, every minute of the gap is judged at its roll."""
+
+    def _processor(self, table, st=16, limb=6):
+        proc = ScheduleProcessor.__new__(ScheduleProcessor)
+        proc.visibility = _TableVis(table)
+        proc.earthlimb_gap_tolerance = limb
+        proc.st_gap_tolerance = st
+        return proc
+
+    def _tolerable(self, proc, n, roll=12.0):
+        coord = SkyCoord(10, 20, frame="icrs", unit="deg")
+        times = _make_time_grid(n + 4)
+        return proc._is_gap_tolerable(coord, times, 2, n, roll=roll)
+
+    def test_the_gap_minutes_at_the_flown_roll_are_asked(self):
+        proc = self._processor(_gap_table(limb=range(4), n=4))
+        assert self._tolerable(proc, 4) is True
+        assert proc.visibility.asked == [(4, 12.0 * u.deg)]
+        assert proc.visibility.kwargs == {"prune": False}
+
+    def test_a_tracker_gap_is_judged_on_every_later_criterion(self):
+        """A real model with the radiator set to "drop": the trackers fail
+        every gap minute, the radiator is clear, so the gap is tolerated.
+        A pruned table would stop at the trackers and read the radiator as
+        failed."""
+        from pandoravisibility import Visibility
+
+        tle1 = (
+            "1 67395U 80229J   26196.69732639  .00000000  00000-0  "
+            "37770-3 0    00"
+        )
+        tle2 = (
+            "2 67395  97.8056 194.9117 0006480  50.2285  39.6294 "
+            "14.88117629    09"
+        )
+        model = Visibility(
+            tle1,
+            tle2,
+            use_trace_sweep=False,
+            radiator_sun_min=60 * u.deg,
+            roll_reactions={"radiator": "drop"},
+        )
+        coord = SkyCoord(10, 20, frame="icrs", unit="deg")
+        times = (
+            Time("2026-07-16T00:00:00", scale="utc") + np.arange(600) * u.min
+        )
+        # A roll and a run of minutes where only the trackers fail
+        for roll in range(0, 360, 10):
+            vis = model.get_visibility(coord, times, roll=roll * u.deg)
+            dark = ~vis["visible"] & vis["boresight_visible"]
+            angle = model.get_radiator_sun_angle(
+                coord, times, roll=roll * u.deg
+            )
+            ok = dark & (angle > 70)
+            runs = np.flatnonzero(np.diff(np.r_[0, ok.astype(int), 0]))
+            starts, stops = runs[::2], runs[1::2]
+            long_enough = np.flatnonzero(stops - starts >= 3)
+            if long_enough.size:
+                start = int(starts[long_enough[0]])
+                length = int(min(stops[long_enough[0]] - start, 10))
+                break
+        else:
+            raise AssertionError("no tracker-only gap found")
+        proc = ScheduleProcessor.__new__(ScheduleProcessor)
+        proc.visibility = model
+        proc.earthlimb_gap_tolerance = 0
+        proc.st_gap_tolerance = 16
+        assert (
+            proc._is_gap_tolerable(coord, times, start, length, roll=roll)
+            is True
+        )
+
+    def test_a_later_minute_failing_the_sun_is_never_tolerated(self):
+        """The first dark minute alone would have said limb."""
+        proc = self._processor(_gap_table(limb=range(4), sun=[3], n=4))
+        assert self._tolerable(proc, 4) is False
+
+    def test_limits_follow_what_the_gap_touches(self):
+        limb_only = self._processor(_gap_table(limb=range(7), n=7))
+        assert self._tolerable(limb_only, 7) is False
+        trackers = self._processor(_gap_table(tracker=range(7), n=7))
+        assert self._tolerable(trackers, 7) is True
+        mixed = self._processor(
+            _gap_table(limb=[0, 1], tracker=range(2, 7), n=7)
+        )
+        assert self._tolerable(mixed, 7) is False
+
+    def test_without_a_roll_the_first_minute_rule_applies(self):
+        """No roll yet: the old path, which this stand-in cannot answer."""
+        proc = self._processor(_gap_table(limb=range(4), n=4))
+        assert self._tolerable(proc, 4, roll=None) is False
+        assert proc.visibility.asked == []
+
+
+class TestSharedPrecomputeWindow:
+    TLE1 = (
+        "1 67395U 80229J   26196.69732639  .00000000  00000-0  37770-3 0    00"
+    )
+    TLE2 = (
+        "2 67395  97.8056 194.9117 0006480  50.2285  39.6294 14.88117629    09"
+    )
+
+    def test_every_model_reads_one_window(self):
+        proc = ScheduleProcessor(self.TLE1, self.TLE2)
+        start = Time("2026-07-16T03:17:30", scale="utc")
+        proc._share_precompute_window(start, start + 2 * u.hour)
+        window = proc.visibility._window
+        assert proc.occultation_visibility._window is window
+        # Whole minutes, widened by max_movement_minutes and an hour
+        assert window["start"].isot == "2026-07-16T01:32:00.000"
+        assert window["step_s"] == 60.0
+        last = window["start"] + (window["n"] - 1) * u.min
+        assert last + 1 * u.min > start + (2 * 60 + 45 + 60) * u.min
+
+    def test_a_model_without_windows_is_skipped(self):
+        proc = ScheduleProcessor.__new__(ScheduleProcessor)
+        proc.visibility = _TableVis(None)
+        proc.max_movement_minutes = 45
+        proc._share_precompute_window(T0, T0 + 1 * u.hour)
